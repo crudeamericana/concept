@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   AiModelDownloadProgress,
+  ByoConfigInput,
   CameraBubbleState,
   CaptureRegion,
   DesktopApi,
@@ -125,6 +126,18 @@ const desktopApi: DesktopApi = {
   transcribeRecording: (recordingId: string, modelId?: string) =>
     ipcRenderer.invoke('ai:transcribe', recordingId, modelId),
   suggestAutoTitle: (recordingId: string) => ipcRenderer.invoke('ai:suggestTitle', recordingId),
+
+  getByoConfig: () => ipcRenderer.invoke('byo:get'),
+  saveByoConfig: (input: ByoConfigInput) => ipcRenderer.invoke('byo:save', input),
+  clearByoConfig: () => ipcRenderer.invoke('byo:clear'),
+  testByoConnection: (input?: ByoConfigInput) => ipcRenderer.invoke('byo:test', input),
+
+  requestMagicLink: (email: string) => ipcRenderer.invoke('account:requestMagicLink', email),
+  verifyMagicLink: (token: string) => ipcRenderer.invoke('account:verifyMagicLink', token),
+  getAccountInfo: () => ipcRenderer.invoke('account:getInfo'),
+  signOutAccount: () => ipcRenderer.invoke('account:signOut'),
+  startPaidCheckout: () => ipcRenderer.invoke('billing:checkout'),
+  openBillingPortal: () => ipcRenderer.invoke('billing:portal'),
 
   toMediaUrl: (filePath: string) => `freeloom-media://local?path=${encodeURIComponent(filePath)}`,
 };

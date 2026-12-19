@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import QRCode from 'qrcode';
@@ -12,6 +13,7 @@ import {
 } from '@freeloom/shared';
 import type { AiModelManager } from './aiModelManager.js';
 import { readTranscript } from './aiRunner.js';
+import { ByoS3Client } from './byoClient.js';
 import type { DeviceAuthStore } from './deviceAuth.js';
 import { exportEdlToFaststartMp4, readProjectEdl } from './edlExport.js';
 import type { LibraryDatabase } from './libraryDb.js';
@@ -44,7 +46,6 @@ async function putWithRetry(
       if (res.ok) return;
       const errText = await res.text().catch(() => '');
       lastErr = new Error(`Upload failed (${res.status}): ${errText}`);
-      // Do not retry 4xx client/cap errors
       if (res.status >= 400 && res.status < 500) break;
     } catch (err) {
       lastErr = err;
@@ -70,10 +71,6 @@ export class ShareManager {
     storageTier: StorageTier,
     onProgress?: (evt: ShareProgressEvent) => void
   ): Promise<ShareRecordingResult> {
-    if (storageTier === 'byo') {
-      throw new Error('BYO S3/R2 direct upload arrives in Phase 5');
-    }
-
     const rec = this.db.getRecordingById(recordingId);
     if (!rec) {
       throw new Error(`Recording ${recordingId} not found in local library`);
@@ -104,10 +101,9 @@ export class ShareManager {
         rnnoiseModelPath,
       });
 
-      // 2. Call POST /api/v1/videos/init (reuses existing shareId when restoring expired links)
-      emit({ stage: 'initializing', percent: 30, message: 'Creating instant share link…' });
-      const [deviceHash, settings] = await Promise.all([
+      const [deviceHash, sessionToken, settings] = await Promise.all([
         this.auth.getDeviceHash(),
+        this.auth.getSessionToken(),
         this.auth.getSettings(),
       ]);
 
@@ -116,12 +112,112 @@ export class ShareManager {
           ? rec.share.shareId
           : undefined;
 
+      const authHeaders: Record<string, string> = {
+        'content-type': 'application/json',
+        'x-device-hash': deviceHash,
+      };
+      if (sessionToken) {
+        authHeaders.authorization = `Bearer ${sessionToken}`;
+      }
+
+      // -----------------------------------------------------------------------
+      // Path A: BYO Storage — bytes upload directly to user's S3/R2/B2 ($0 operator cost)
+      // -----------------------------------------------------------------------
+      if (storageTier === 'byo') {
+        const byoConfig = await this.auth.getByoCredentials();
+        if (!byoConfig) {
+          throw new Error('BYO storage is not configured yet. Open Storage & Plan to connect your R2 or S3 bucket.');
+        }
+
+        const client = new ByoS3Client(byoConfig, this.fetchImpl);
+        const token = randomBytes(8).toString('hex');
+        const baseName = `${rec.id}-${token}`;
+
+        let thumbnailUrl: string | undefined;
+        if (rec.thumbnailPath) {
+          emit({ stage: 'uploading_thumbnail', percent: 35, message: 'Uploading thumbnail to your BYO bucket…' });
+          try {
+            const thumbBytes = await readFile(rec.thumbnailPath);
+            if (thumbBytes.byteLength > 0) {
+              const res = await client.putObject(`${baseName}.jpg`, thumbBytes, 'image/jpeg');
+              thumbnailUrl = res.publicUrl;
+            }
+          } catch {
+            // Non-fatal thumbnail upload failure
+          }
+        }
+
+        let transcriptUrl: string | undefined;
+        if (editedTranscript && editedTranscript.words.length > 0) {
+          try {
+            const trBytes = Buffer.from(JSON.stringify(editedTranscript), 'utf8');
+            const res = await client.putObject(`${baseName}.json`, trBytes, 'application/json');
+            transcriptUrl = res.publicUrl;
+          } catch {
+            // Non-fatal transcript upload failure
+          }
+        }
+
+        emit({ stage: 'uploading_video', percent: 55, message: 'Uploading video directly to your BYO bucket…' });
+        const videoBytes = await readFile(exported.outputPath);
+        const uploadedVideo = await client.putObject(`${baseName}.mp4`, videoBytes, 'video/mp4');
+
+        emit({ stage: 'completing', percent: 90, message: 'Registering permanent BYO share link…' });
+        const regRes = await this.fetchImpl(`${settings.apiBaseUrl}/api/v1/videos/register-byo`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            title: rec.title,
+            durationMs: exported.durationMs || rec.durationMs,
+            width: rec.width,
+            height: rec.height,
+            sizeBytes: (await stat(exported.outputPath)).size,
+            mediaUrl: uploadedVideo.publicUrl,
+            thumbnailUrl,
+            transcriptUrl,
+            existingVideoId,
+          }),
+        });
+
+        if (!regRes.ok) {
+          const msg = await regRes.text().catch(() => regRes.statusText);
+          throw new Error(`BYO link registration failed (${regRes.status}): ${msg}`);
+        }
+
+        const regData = (await regRes.json()) as { id: string; shareUrl: string };
+        const updated = this.db.upsertShare(rec.id, {
+          shareId: regData.id,
+          storageTier: 'byo',
+          status: 'active',
+          shareUrl: regData.shareUrl,
+          mediaUrl: uploadedVideo.publicUrl,
+          expiresAt: null,
+          uploadedAt: Date.now(),
+          remoteKey: uploadedVideo.objectKey,
+        });
+
+        const qrSvg = await generateQrSvg(regData.shareUrl);
+        emit({
+          stage: 'done',
+          percent: 100,
+          shareUrl: regData.shareUrl,
+          message: 'Permanent BYO link live!',
+        });
+
+        return {
+          recording: updated ?? rec,
+          shareUrl: regData.shareUrl,
+          qrSvg,
+        };
+      }
+
+      // -----------------------------------------------------------------------
+      // Path B: Hosted Free (45d, 1080p) or Paid ($10/mo, Permanent 2K) on R2
+      // -----------------------------------------------------------------------
+      emit({ stage: 'initializing', percent: 30, message: 'Creating instant share link…' });
       const initRes = await this.fetchImpl(`${settings.apiBaseUrl}/api/v1/videos/init`, {
         method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-device-hash': deviceHash,
-        },
+        headers: authHeaders,
         body: JSON.stringify({
           title: rec.title,
           durationMs: exported.durationMs || rec.durationMs,
@@ -141,7 +237,6 @@ export class ShareManager {
 
       const initData = (await initRes.json()) as InitVideoResponse;
 
-      // Persist uploading status immediately so instant link is visible right away
       this.db.upsertShare(rec.id, {
         shareId: initData.id,
         storageTier,
@@ -153,7 +248,6 @@ export class ShareManager {
         remoteKey: initData.objectKey,
       });
 
-      // 3. Upload thumbnail first for fast Slack/Discord/GitHub unfurls
       let uploadedThumb = false;
       if (rec.thumbnailPath) {
         emit({
@@ -169,11 +263,10 @@ export class ShareManager {
             uploadedThumb = true;
           }
         } catch {
-          // Non-fatal: proceed with video upload even if thumbnail fails
+          // Non-fatal
         }
       }
 
-      // 3b. Upload EDL-remapped transcript.json if present
       let uploadedTranscript = false;
       if (editedTranscript && editedTranscript.words.length > 0 && initData.uploadTargets.transcript) {
         try {
@@ -181,11 +274,10 @@ export class ShareManager {
           await putWithRetry(this.fetchImpl, initData.uploadTargets.transcript, transcriptBytes);
           uploadedTranscript = true;
         } catch {
-          // Non-fatal: video remains shareable even if transcript upload fails
+          // Non-fatal
         }
       }
 
-      // 4. Upload video MP4
       emit({
         stage: 'uploading_video',
         percent: 55,
@@ -195,7 +287,6 @@ export class ShareManager {
       const videoBytes = await readFile(exported.outputPath);
       await putWithRetry(this.fetchImpl, initData.uploadTargets.video, videoBytes);
 
-      // 5. Finalize on backend (triggers server-side R2 HEAD size check)
       emit({
         stage: 'completing',
         percent: 90,
@@ -206,10 +297,7 @@ export class ShareManager {
         `${settings.apiBaseUrl}/api/v1/videos/${initData.id}/complete`,
         {
           method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'x-device-hash': deviceHash,
-          },
+          headers: authHeaders,
           body: JSON.stringify({
             actualSizeBytes: (await stat(exported.outputPath)).size,
             hasThumbnail: uploadedThumb,
@@ -261,20 +349,20 @@ export class ShareManager {
     const rec = this.db.getRecordingById(recordingId);
     if (!rec || !rec.share) return rec;
 
-    const [deviceHash, settings] = await Promise.all([
+    const [deviceHash, sessionToken, settings] = await Promise.all([
       this.auth.getDeviceHash(),
+      this.auth.getSessionToken(),
       this.auth.getSettings(),
     ]);
 
+    const headers: Record<string, string> = { 'x-device-hash': deviceHash };
+    if (sessionToken) headers.authorization = `Bearer ${sessionToken}`;
+
     const res = await this.fetchImpl(
       `${settings.apiBaseUrl}/api/v1/videos/${encodeURIComponent(rec.share.shareId)}`,
-      {
-        method: 'DELETE',
-        headers: { 'x-device-hash': deviceHash },
-      }
+      { method: 'DELETE', headers }
     );
 
-    // Treat 404 as already removed remotely
     if (!res.ok && res.status !== 404) {
       const msg = await res.text().catch(() => res.statusText);
       throw new Error(`Unpublish failed (${res.status}): ${msg}`);

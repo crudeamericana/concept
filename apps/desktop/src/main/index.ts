@@ -3,6 +3,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, clipboard, ipcMain, net, protocol, safeStorage, shell } from 'electron';
 import type {
   AiModelDownloadProgress,
+  ByoConfigInput,
   CameraBubbleState,
   CaptureRegion,
   DesktopSettings,
@@ -12,6 +13,7 @@ import type {
   RecorderHudState,
   ShareProgressEvent,
   StorageTier,
+  UserAccountInfo,
 } from '@freeloom/shared';
 import { AiModelManager } from './aiModelManager.js';
 import {
@@ -20,6 +22,7 @@ import {
   suggestAutoTitleLocal,
   transcribeWithWhisperCpp,
 } from './aiRunner.js';
+import { ByoS3Client } from './byoClient.js';
 import { listCaptureSources, registerDisplayMediaHandler, setActiveCaptureSelection } from './capture.js';
 import { DeviceAuthStore } from './deviceAuth.js';
 import {
@@ -308,6 +311,120 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle('settings:update', (_evt, patch: Partial<DesktopSettings>) =>
     deviceAuth.updateSettings(patch)
   );
+
+  // BYO Storage (credentials stored strictly in OS Keychain)
+  ipcMain.handle('byo:get', () => deviceAuth.getByoPublicConfig());
+  ipcMain.handle('byo:save', (_evt, input: ByoConfigInput) => deviceAuth.saveByoCredentials(input));
+  ipcMain.handle('byo:clear', () => deviceAuth.clearByoCredentials());
+  ipcMain.handle('byo:test', async (_evt, input?: ByoConfigInput) => {
+    const config = input ?? (await deviceAuth.getByoCredentials());
+    if (!config) {
+      return {
+        ok: false,
+        canWrite: false,
+        publicHeadOk: false,
+        range206Ok: false,
+        corsOk: false,
+        cleanedUp: false,
+        message: 'Fill in or save your BYO bucket credentials before testing.',
+      };
+    }
+    return new ByoS3Client(config).testConnection();
+  });
+
+  // Optional Account & $10/mo Paid Hosting
+  ipcMain.handle('account:requestMagicLink', async (_evt, email: string) => {
+    const { apiBaseUrl } = await deviceAuth.getSettings();
+    const res = await fetch(`${apiBaseUrl}/api/v1/auth/magic-link`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    if (!res.ok) {
+      const msg = await res.text().catch(() => res.statusText);
+      throw new Error(`Magic link request failed (${res.status}): ${msg}`);
+    }
+    return (await res.json()) as { ok: boolean; devToken?: string };
+  });
+
+  ipcMain.handle('account:verifyMagicLink', async (_evt, token: string) => {
+    const { apiBaseUrl } = await deviceAuth.getSettings();
+    const res = await fetch(`${apiBaseUrl}/api/v1/auth/verify`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    if (!res.ok) {
+      const msg = await res.text().catch(() => res.statusText);
+      throw new Error(`Verification failed (${res.status}): ${msg}`);
+    }
+    const data = (await res.json()) as { sessionToken: string; user: UserAccountInfo };
+    await deviceAuth.saveSessionToken(data.sessionToken);
+    return data.user;
+  });
+
+  ipcMain.handle('account:getInfo', async () => {
+    const [token, { apiBaseUrl }] = await Promise.all([
+      deviceAuth.getSessionToken(),
+      deviceAuth.getSettings(),
+    ]);
+    if (!token) return null;
+    try {
+      const res = await fetch(`${apiBaseUrl}/api/v1/auth/me`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as UserAccountInfo;
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle('account:signOut', () => deviceAuth.clearSessionToken());
+
+  ipcMain.handle('billing:checkout', async () => {
+    const [token, { apiBaseUrl }] = await Promise.all([
+      deviceAuth.getSessionToken(),
+      deviceAuth.getSettings(),
+    ]);
+    if (!token) throw new Error('Sign in first to start Paid Hosting ($10/mo).');
+    const res = await fetch(`${apiBaseUrl}/api/v1/billing/checkout`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      const msg = await res.text().catch(() => res.statusText);
+      throw new Error(`Checkout failed (${res.status}): ${msg}`);
+    }
+    const data = (await res.json()) as { checkoutUrl: string };
+    const parsed = new URL(data.checkoutUrl);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      await shell.openExternal(parsed.toString());
+    }
+    return data;
+  });
+
+  ipcMain.handle('billing:portal', async () => {
+    const [token, { apiBaseUrl }] = await Promise.all([
+      deviceAuth.getSessionToken(),
+      deviceAuth.getSettings(),
+    ]);
+    if (!token) throw new Error('Sign in first to open Billing Portal.');
+    const res = await fetch(`${apiBaseUrl}/api/v1/billing/portal`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      const msg = await res.text().catch(() => res.statusText);
+      throw new Error(`Billing portal failed (${res.status}): ${msg}`);
+    }
+    const data = (await res.json()) as { portalUrl: string };
+    const parsed = new URL(data.portalUrl);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      await shell.openExternal(parsed.toString());
+    }
+    return data;
+  });
 
   app.on('activate', () => {
     windowManager.createMainWindow();
