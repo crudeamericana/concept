@@ -1,6 +1,9 @@
-import type { StorageTier } from './constants.js';
+import type { ShareStatus, StorageTier } from './constants.js';
 
 export type CaptureMode = 'screen' | 'window' | 'region';
+export type CountdownSeconds = 0 | 3 | 5;
+export type RecorderPhase = 'idle' | 'countdown' | 'recording' | 'paused' | 'finalizing';
+export type HudAction = 'pause' | 'resume' | 'stop' | 'restart' | 'cancel' | 'toggle-mute';
 
 export interface CaptureSource {
   id: string;
@@ -26,6 +29,58 @@ export interface CameraBubbleState {
   /** Diameter as fraction of capture height (e.g. 0.16 = small, 0.22 = medium, 0.28 = large) */
   normSize: number;
   mirrored: boolean;
+}
+
+export interface RecorderHudState {
+  phase: RecorderPhase;
+  elapsedMs: number;
+  countdownRemaining: number;
+  segmentCount: number;
+  muted: boolean;
+}
+
+export interface LocalRecordingShare {
+  shareId: string;
+  storageTier: StorageTier;
+  status: ShareStatus;
+  shareUrl: string;
+  mediaUrl: string;
+  expiresAt: number | null;
+  uploadedAt: number;
+}
+
+export interface LocalRecording {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  durationMs: number;
+  width: number;
+  height: number;
+  fps: number;
+  sizeBytes: number;
+  localDir: string;
+  mediaPath: string;
+  thumbnailPath: string | null;
+  hasTranscript: boolean;
+  edlHash: string | null;
+  share: LocalRecordingShare | null;
+}
+
+export interface RecoverableSession {
+  sessionId: string;
+  segmentCount: number;
+  totalSizeBytes: number;
+  startedAt: number;
+}
+
+export interface FinalizeRecordingInput {
+  sessionId: string;
+  title?: string;
+  durationMs: number;
+  width: number;
+  height: number;
+  fps: number;
 }
 
 export interface FfmpegCapabilities {
@@ -58,17 +113,44 @@ export interface SpikeExportResult {
 
 export interface DesktopApi {
   platform: string;
+  // Capture & region selection
   listCaptureSources: () => Promise<CaptureSource[]>;
   selectCaptureSource: (sourceId: string, includeSystemAudio: boolean) => Promise<void>;
+  openRegionSelector: (displayId?: string) => Promise<CaptureRegion | null>;
+  submitRegionSelection: (region: CaptureRegion | null) => Promise<void>;
+
+  // Camera bubble & floating HUD
   setCameraBubbleVisible: (visible: boolean) => Promise<CameraBubbleState>;
   updateCameraBubble: (patch: Partial<CameraBubbleState>) => Promise<CameraBubbleState>;
   getCameraBubbleState: () => Promise<CameraBubbleState>;
   onCameraBubbleChanged: (listener: (state: CameraBubbleState) => void) => () => void;
   setHudVisible: (visible: boolean) => Promise<void>;
+  updateHudState: (state: RecorderHudState) => Promise<void>;
+  getHudState: () => Promise<RecorderHudState>;
+  onHudStateChanged: (listener: (state: RecorderHudState) => void) => () => void;
+  sendHudAction: (action: HudAction) => Promise<void>;
+  onHudAction: (listener: (action: HudAction) => void) => () => void;
+
+  // FFmpeg & segmented crash-safe recording
   probeFfmpeg: () => Promise<FfmpegCapabilities>;
   saveRecordingChunk: (sessionId: string, chunkIndex: number, data: Uint8Array) => Promise<string>;
+  appendSegmentChunk: (sessionId: string, segmentIndex: number, data: Uint8Array) => Promise<string>;
+  finalizeRecording: (input: FinalizeRecordingInput) => Promise<LocalRecording>;
+  discardRecordingSession: (sessionId: string) => Promise<void>;
   finalizeAndExportSpike: (
     sessionId: string,
     storageTier: StorageTier
   ) => Promise<SpikeExportResult>;
+
+  // Crash recovery
+  listRecoverableSessions: () => Promise<RecoverableSession[]>;
+  recoverSession: (sessionId: string) => Promise<LocalRecording>;
+  discardRecoverableSession: (sessionId: string) => Promise<void>;
+
+  // Local Library
+  listRecordings: (search?: string) => Promise<LocalRecording[]>;
+  renameRecording: (id: string, title: string) => Promise<LocalRecording | null>;
+  deleteRecording: (id: string) => Promise<boolean>;
+  revealRecordingInFolder: (id: string) => Promise<void>;
+  toMediaUrl: (filePath: string) => string;
 }

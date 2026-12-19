@@ -59,3 +59,58 @@ export const DEFAULT_FILLER_WORDS = [
 ] as const;
 
 export const DEFAULT_LONG_PAUSE_MS = 1200;
+
+export interface LibraryStatusBadge {
+  kind: 'local_only' | 'uploading' | 'free_hosted' | 'expiring_soon' | 'expired' | 'byo' | 'paid';
+  label: string;
+  daysRemaining: number | null;
+}
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+export function computeLibraryStatusBadge(
+  share: {
+    storageTier: StorageTier;
+    status: ShareStatus;
+    expiresAt: number | null;
+  } | null,
+  nowMs: number = Date.now()
+): LibraryStatusBadge {
+  if (!share || share.status === 'deleted' || share.status === 'local_only') {
+    return { kind: 'local_only', label: 'Local only', daysRemaining: null };
+  }
+
+  if (share.status === 'uploading') {
+    return { kind: 'uploading', label: 'Uploading…', daysRemaining: null };
+  }
+
+  if (share.storageTier === 'byo') {
+    return { kind: 'byo', label: 'BYO hosted · Permanent', daysRemaining: null };
+  }
+
+  if (share.storageTier === 'paid') {
+    return { kind: 'paid', label: 'Paid hosted · Permanent', daysRemaining: null };
+  }
+
+  // Free hosted tier with expiry tracking
+  if (share.status === 'expired' || (share.expiresAt !== null && share.expiresAt <= nowMs)) {
+    return { kind: 'expired', label: 'Expired', daysRemaining: 0 };
+  }
+
+  const daysRemaining =
+    share.expiresAt !== null ? Math.max(1, Math.ceil((share.expiresAt - nowMs) / MS_PER_DAY)) : null;
+
+  if (daysRemaining !== null && daysRemaining <= EXPIRING_SOON_THRESHOLD_DAYS) {
+    return {
+      kind: 'expiring_soon',
+      label: `Expiring soon · ${daysRemaining}d left`,
+      daysRemaining,
+    };
+  }
+
+  return {
+    kind: 'free_hosted',
+    label: daysRemaining !== null ? `Free hosted · ${daysRemaining}d left` : 'Free hosted',
+    daysRemaining,
+  };
+}

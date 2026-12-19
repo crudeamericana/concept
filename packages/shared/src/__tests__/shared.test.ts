@@ -3,6 +3,7 @@ import {
   InitVideoRequestSchema,
   RegisterByoRequestSchema,
   computeEditedDurationMs,
+  computeLibraryStatusBadge,
   detectFillerAndPauseIntervals,
   isValidByoPublicUrl,
   subtractExcludedIntervals,
@@ -118,5 +119,43 @@ describe('API tier validation & BYO SSRF protection', () => {
         mediaUrl: 'https://r2.mybrand.com/videos/demo-4k.mp4',
       }).success
     ).toBe(true);
+  });
+});
+
+describe('Library status badges', () => {
+  const now = 1_700_000_000_000;
+  const dayMs = 24 * 60 * 60 * 1000;
+
+  it('computes accurate badges for local, free, expiring soon, expired, BYO, and paid shares', () => {
+    expect(computeLibraryStatusBadge(null, now).kind).toBe('local_only');
+    expect(
+      computeLibraryStatusBadge({ storageTier: 'free', status: 'uploading', expiresAt: null }, now)
+        .kind
+    ).toBe('uploading');
+    expect(
+      computeLibraryStatusBadge(
+        { storageTier: 'free', status: 'active', expiresAt: now + 30 * dayMs },
+        now
+      )
+    ).toEqual({ kind: 'free_hosted', label: 'Free hosted · 30d left', daysRemaining: 30 });
+    expect(
+      computeLibraryStatusBadge(
+        { storageTier: 'free', status: 'active', expiresAt: now + 4 * dayMs },
+        now
+      )
+    ).toEqual({ kind: 'expiring_soon', label: 'Expiring soon · 4d left', daysRemaining: 4 });
+    expect(
+      computeLibraryStatusBadge(
+        { storageTier: 'free', status: 'active', expiresAt: now - 1000 },
+        now
+      ).kind
+    ).toBe('expired');
+    expect(
+      computeLibraryStatusBadge({ storageTier: 'byo', status: 'active', expiresAt: null }, now).kind
+    ).toBe('byo');
+    expect(
+      computeLibraryStatusBadge({ storageTier: 'paid', status: 'active', expiresAt: null }, now)
+        .kind
+    ).toBe('paid');
   });
 });
