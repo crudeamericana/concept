@@ -1,0 +1,267 @@
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { LocalRecording, LocalRecordingShare, ShareStatus, StorageTier } from '@freeloom/shared';
+
+interface RecordingJoinedRow {
+  id: string;
+  title: string;
+  created_at: number;
+  updated_at: number;
+  duration_ms: number;
+  width: number;
+  height: number;
+  fps: number;
+  local_dir: string;
+  media_path: string;
+  thumbnail_path: string | null;
+  size_bytes: number;
+  has_transcript: number;
+  edl_hash: string | null;
+  share_id: string | null;
+  share_tier: string | null;
+  share_status: string | null;
+  share_url: string | null;
+  share_media_url: string | null;
+  share_expires_at: number | null;
+  share_uploaded_at: number | null;
+}
+
+export interface NewRecordingRecord {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  durationMs: number;
+  width: number;
+  height: number;
+  fps: number;
+  sizeBytes: number;
+  localDir: string;
+  mediaPath: string;
+  thumbnailPath: string | null;
+  hasTranscript?: boolean;
+  edlHash?: string | null;
+}
+
+function mapRow(row: RecordingJoinedRow): LocalRecording {
+  const share: LocalRecordingShare | null =
+    row.share_id && row.share_tier && row.share_status && row.share_url && row.share_media_url
+      ? {
+          shareId: row.share_id,
+          storageTier: row.share_tier as StorageTier,
+          status: row.share_status as ShareStatus,
+          shareUrl: row.share_url,
+          mediaUrl: row.share_media_url,
+          expiresAt: row.share_expires_at,
+          uploadedAt: row.share_uploaded_at ?? row.created_at,
+        }
+      : null;
+
+  return {
+    id: row.id,
+    title: row.title,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    durationMs: row.duration_ms,
+    width: row.width,
+    height: row.height,
+    fps: row.fps,
+    sizeBytes: row.size_bytes,
+    localDir: row.local_dir,
+    mediaPath: row.media_path,
+    thumbnailPath: row.thumbnail_path,
+    hasTranscript: Boolean(row.has_transcript),
+    edlHash: row.edl_hash,
+    share,
+  };
+}
+
+const SELECT_WITH_SHARE_SQL = `
+  SELECT
+    r.id, r.title, r.created_at, r.updated_at, r.duration_ms,
+    r.width, r.height, r.fps, r.local_dir, r.media_path, r.thumbnail_path,
+    r.size_bytes, r.has_transcript, r.edl_hash,
+    s.share_id, s.storage_tier AS share_tier, s.status AS share_status,
+    s.share_url, s.media_url AS share_media_url,
+    s.expires_at AS share_expires_at, s.uploaded_at AS share_uploaded_at
+  FROM recordings r
+  LEFT JOIN shares s ON s.recording_id = r.id AND s.status != 'deleted'
+`;
+
+/**
+ * Local SQLite library store powered by built-in node:sqlite (DatabaseSync),
+ * avoiding native C++ ABI rebuild issues between Node and Electron.
+ */
+export class LibraryDatabase {
+  private readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ':memory:') {
+      mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.migrate();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS recordings (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        width INTEGER NOT NULL,
+        height INTEGER NOT NULL,
+        fps INTEGER NOT NULL,
+        local_dir TEXT NOT NULL,
+        media_path TEXT NOT NULL,
+        thumbnail_path TEXT,
+        size_bytes INTEGER NOT NULL,
+        has_transcript INTEGER NOT NULL DEFAULT 0,
+        edl_hash TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_recordings_created_at ON recordings(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS shares (
+        recording_id TEXT PRIMARY KEY REFERENCES recordings(id) ON DELETE CASCADE,
+        share_id TEXT NOT NULL,
+        storage_tier TEXT NOT NULL,
+        status TEXT NOT NULL,
+        share_url TEXT NOT NULL,
+        media_url TEXT NOT NULL,
+        expires_at INTEGER,
+        uploaded_at INTEGER NOT NULL,
+        remote_key TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS ai_models (
+        model_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        version TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        local_path TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        installed_at INTEGER NOT NULL
+      );
+    `);
+  }
+
+  insertRecording(rec: NewRecordingRecord): LocalRecording {
+    const stmt = this.db.prepare(`
+      INSERT INTO recordings (
+        id, title, created_at, updated_at, duration_ms, width, height, fps,
+        local_dir, media_path, thumbnail_path, size_bytes, has_transcript, edl_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    stmt.run(
+      rec.id,
+      rec.title,
+      rec.createdAt,
+      rec.updatedAt,
+      rec.durationMs,
+      rec.width,
+      rec.height,
+      rec.fps,
+      rec.localDir,
+      rec.mediaPath,
+      rec.thumbnailPath,
+      rec.sizeBytes,
+      rec.hasTranscript ? 1 : 0,
+      rec.edlHash ?? null
+    );
+
+    const saved = this.getRecordingById(rec.id);
+    if (!saved) {
+      throw new Error(`Failed to reload inserted recording ${rec.id}`);
+    }
+    return saved;
+  }
+
+  hasRecording(id: string): boolean {
+    const row = this.db.prepare('SELECT 1 AS found FROM recordings WHERE id = ?').get(id) as
+      | { found: number }
+      | undefined;
+    return Boolean(row?.found);
+  }
+
+  getRecordingById(id: string): LocalRecording | null {
+    const row = this.db
+      .prepare(`${SELECT_WITH_SHARE_SQL} WHERE r.id = ?`)
+      .get(id) as RecordingJoinedRow | undefined;
+    return row ? mapRow(row) : null;
+  }
+
+  listRecordings(search?: string): LocalRecording[] {
+    const trimmed = search?.trim();
+    const rows = trimmed
+      ? (this.db
+          .prepare(`${SELECT_WITH_SHARE_SQL} WHERE LOWER(r.title) LIKE LOWER(?) ORDER BY r.created_at DESC`)
+          .all(`%${trimmed}%`) as unknown as RecordingJoinedRow[])
+      : (this.db
+          .prepare(`${SELECT_WITH_SHARE_SQL} ORDER BY r.created_at DESC`)
+          .all() as unknown as RecordingJoinedRow[]);
+    return rows.map(mapRow);
+  }
+
+  renameRecording(id: string, title: string): LocalRecording | null {
+    const clean = title.trim();
+    if (!clean) return this.getRecordingById(id);
+    const now = Date.now();
+    this.db
+      .prepare('UPDATE recordings SET title = ?, updated_at = ? WHERE id = ?')
+      .run(clean, now, id);
+    return this.getRecordingById(id);
+  }
+
+  deleteRecording(id: string): LocalRecording | null {
+    const existing = this.getRecordingById(id);
+    if (!existing) return null;
+    this.db.prepare('DELETE FROM recordings WHERE id = ?').run(id);
+    return existing;
+  }
+
+  upsertShare(
+    recordingId: string,
+    share: LocalRecordingShare & { remoteKey?: string | null }
+  ): LocalRecording | null {
+    this.db
+      .prepare(`
+        INSERT INTO shares (
+          recording_id, share_id, storage_tier, status, share_url, media_url,
+          expires_at, uploaded_at, remote_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(recording_id) DO UPDATE SET
+          share_id = excluded.share_id,
+          storage_tier = excluded.storage_tier,
+          status = excluded.status,
+          share_url = excluded.share_url,
+          media_url = excluded.media_url,
+          expires_at = excluded.expires_at,
+          uploaded_at = excluded.uploaded_at,
+          remote_key = excluded.remote_key
+      `)
+      .run(
+        recordingId,
+        share.shareId,
+        share.storageTier,
+        share.status,
+        share.shareUrl,
+        share.mediaUrl,
+        share.expiresAt,
+        share.uploadedAt,
+        share.remoteKey ?? null
+      );
+
+    return this.getRecordingById(recordingId);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

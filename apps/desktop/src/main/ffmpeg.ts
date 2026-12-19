@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { open, stat } from 'node:fs/promises';
+import { open, rm, stat, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -381,4 +382,221 @@ export async function exportFaststartMp4(
     faststartVerified,
     elapsedMs: Date.now() - startedAt,
   };
+}
+
+export interface ProbedMediaInfo {
+  durationMs: number;
+  width: number;
+  height: number;
+  fps: number;
+  hasAudio: boolean;
+}
+
+/**
+ * Probes duration, resolution, fps, and audio stream presence using only the `ffmpeg` binary
+ * (avoids needing a separate bundled `ffprobe` binary).
+ */
+export async function probeMediaInfo(
+  mediaPath: string,
+  resourcesRoot?: string
+): Promise<ProbedMediaInfo> {
+  const binaryPath = resolveFfmpegBinary(resourcesRoot);
+
+  const stderr = await new Promise<string>((resolve) => {
+    const child = spawn(binaryPath, ['-hide_banner', '-i', mediaPath], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let errText = '';
+    child.stderr.on('data', (chunk: Buffer) => {
+      errText += chunk.toString();
+    });
+    child.on('error', () => resolve(''));
+    child.on('close', () => resolve(errText));
+  });
+
+  let durationMs = 0;
+  const durMatch = /Duration:\s*(\d{2}):(\d{2}):(\d{2})\.(\d{1,3})/.exec(stderr);
+  if (durMatch) {
+    const hours = Number(durMatch[1]);
+    const mins = Number(durMatch[2]);
+    const secs = Number(durMatch[3]);
+    const fracStr = (durMatch[4] ?? '0').padEnd(3, '0').slice(0, 3);
+    durationMs = Math.round(((hours * 3600 + mins * 60 + secs) * 1000) + Number(fracStr));
+  }
+
+  let width = 1280;
+  let height = 720;
+  let fps = 30;
+  const videoLine = stderr
+    .split(/\r?\n/)
+    .find((line) => /Stream\s+#\d+:\d+.*Video:/.test(line));
+  if (videoLine) {
+    const dimMatch = /\b(\d{2,5})x(\d{2,5})\b/.exec(videoLine);
+    if (dimMatch) {
+      width = Number(dimMatch[1]);
+      height = Number(dimMatch[2]);
+    }
+    const fpsMatch = /\b(\d+(?:\.\d+)?)\s*(?:fps|tbr)\b/.exec(videoLine);
+    if (fpsMatch) {
+      fps = Math.max(1, Math.round(Number(fpsMatch[1])));
+    }
+  }
+
+  const hasAudio = /Stream\s+#\d+:\d+.*Audio:/.test(stderr);
+  return { durationMs, width, height, fps, hasAudio };
+}
+
+/**
+ * Concatenates 1 or more crash-safe recording segments (produced across pause/resume cycles)
+ * into a single master H.264/AAC faststart MP4 with PTS normalization to avoid A/V drift.
+ */
+export async function concatenateSegmentsToMasterMp4(
+  segmentPaths: readonly string[],
+  outputPath: string,
+  resourcesRoot?: string
+): Promise<{ encoderUsed: string; info: ProbedMediaInfo; sizeBytes: number; faststartVerified: boolean }> {
+  if (segmentPaths.length === 0) {
+    throw new Error('Cannot finalize recording: no non-empty raw segments found');
+  }
+
+  const caps = await probeFfmpeg(resourcesRoot);
+  if (!caps.available || !caps.binaryPath || caps.availableH264Encoders.length === 0) {
+    throw new Error('FFmpeg with an H.264 encoder is not available');
+  }
+
+  const segmentInfos = await Promise.all(
+    segmentPaths.map((seg) => probeMediaInfo(seg, resourcesRoot))
+  );
+  const allHaveAudio = segmentInfos.every((si) => si.hasAudio);
+
+  let filterScriptPath: string | null = null;
+  if (segmentPaths.length > 1) {
+    const filterLines: string[] = [];
+    const concatInputs: string[] = [];
+
+    for (let i = 0; i < segmentPaths.length; i++) {
+      filterLines.push(`[${i}:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,setpts=PTS-STARTPTS[v${i}];`);
+      if (allHaveAudio) {
+        filterLines.push(`[${i}:a]asetpts=PTS-STARTPTS[a${i}];`);
+        concatInputs.push(`[v${i}][a${i}]`);
+      } else {
+        concatInputs.push(`[v${i}]`);
+      }
+    }
+
+    if (allHaveAudio) {
+      filterLines.push(`${concatInputs.join('')}concat=n=${segmentPaths.length}:v=1:a=1[vout][aout]`);
+    } else {
+      filterLines.push(`${concatInputs.join('')}concat=n=${segmentPaths.length}:v=1:a=0[vout]`);
+    }
+
+    filterScriptPath = path.join(
+      os.tmpdir(),
+      `freeloom-concat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.ffscript`
+    );
+    await writeFile(filterScriptPath, filterLines.join('\n'), 'utf8');
+  }
+
+  let encoderUsed: string | null = null;
+  let lastError: unknown = null;
+
+  try {
+    for (const candidate of caps.availableH264Encoders) {
+      try {
+        const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error'];
+        for (const seg of segmentPaths) {
+          args.push('-i', seg);
+        }
+
+        if (filterScriptPath) {
+          args.push('-filter_complex_script', filterScriptPath, '-map', '[vout]');
+          if (allHaveAudio) {
+            args.push('-map', '[aout]');
+          }
+        } else {
+          args.push('-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2');
+        }
+
+        args.push('-c:v', candidate, '-pix_fmt', 'yuv420p');
+        if (candidate === 'libx264') {
+          args.push('-preset', 'veryfast', '-crf', '20');
+        } else {
+          args.push('-b:v', '6000k');
+        }
+
+        if (allHaveAudio) {
+          args.push('-c:a', 'aac', '-b:a', '160k');
+        } else {
+          args.push('-an');
+        }
+
+        args.push('-movflags', '+faststart', outputPath);
+        await runFfmpeg(caps.binaryPath, args);
+        encoderUsed = candidate;
+        break;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+  } finally {
+    if (filterScriptPath) {
+      await rm(filterScriptPath, { force: true });
+    }
+  }
+
+  if (!encoderUsed) {
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('All available H.264 encoders failed while concatenating recording segments');
+  }
+
+  const [fileInfo, mediaInfo, faststartVerified] = await Promise.all([
+    stat(outputPath),
+    probeMediaInfo(outputPath, resourcesRoot),
+    verifyMp4FaststartFile(outputPath),
+  ]);
+
+  return {
+    encoderUsed,
+    info: mediaInfo,
+    sizeBytes: fileInfo.size,
+    faststartVerified,
+  };
+}
+
+/**
+ * Extracts a crisp JPEG preview frame for the local library and future link unfurls.
+ */
+export async function extractThumbnailJpg(
+  mediaPath: string,
+  outputPath: string,
+  resourcesRoot?: string
+): Promise<boolean> {
+  const binaryPath = resolveFfmpegBinary(resourcesRoot);
+  for (const seekSec of ['0.5', '0']) {
+    try {
+      await runFfmpeg(binaryPath, [
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-ss',
+        seekSec,
+        '-i',
+        mediaPath,
+        '-vf',
+        "scale='min(640,iw)':-2",
+        '-frames:v',
+        '1',
+        '-q:v',
+        '4',
+        outputPath,
+      ]);
+      const st = await stat(outputPath);
+      if (st.size > 0) return true;
+    } catch {
+      // Fall back to 0s seek if recording is shorter than 0.5s
+    }
+  }
+  return false;
 }
