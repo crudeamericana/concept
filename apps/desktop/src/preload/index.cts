@@ -16,6 +16,7 @@ import type {
 
 const desktopApi: DesktopApi = {
   platform: process.platform,
+  appVersion: process.env.npm_package_version ?? '0.1.0',
   listCaptureSources: () => ipcRenderer.invoke('capture:listSources'),
   selectCaptureSource: (sourceId: string, includeSystemAudio: boolean) =>
     ipcRenderer.invoke('capture:selectSource', sourceId, includeSystemAudio),
@@ -138,6 +139,13 @@ const desktopApi: DesktopApi = {
   signOutAccount: () => ipcRenderer.invoke('account:signOut'),
   startPaidCheckout: () => ipcRenderer.invoke('billing:checkout'),
   openBillingPortal: () => ipcRenderer.invoke('billing:portal'),
+
+  getPermissionsStatus: () => ipcRenderer.invoke('permissions:status'),
+  requestMediaPermission: (kind: 'camera' | 'microphone') =>
+    ipcRenderer.invoke('permissions:request', kind),
+  openPermissionSettings: (kind: 'screen' | 'camera' | 'microphone') =>
+    ipcRenderer.invoke('permissions:openSettings', kind),
+  checkForUpdates: () => ipcRenderer.invoke('app:checkUpdates'),
 
   toMediaUrl: (filePath: string) => `freeloom-media://local?path=${encodeURIComponent(filePath)}`,
 };

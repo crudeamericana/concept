@@ -33,8 +33,15 @@ import {
 } from './edlExport.js';
 import { exportFaststartMp4, probeFfmpeg } from './ffmpeg.js';
 import { LibraryDatabase } from './libraryDb.js';
+import {
+  getMediaPermissionsStatus,
+  openPermissionSettings,
+  requestMediaPermission,
+  type MediaPermissionKind,
+} from './permissions.js';
 import { RecordingManager } from './recordingManager.js';
 import { ShareManager, generateQrSvg } from './shareManager.js';
+import { checkForAppUpdate } from './updater.js';
 import { DesktopWindowManager, resolvePreloadPath } from './windows.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -425,6 +432,16 @@ async function bootstrap(): Promise<void> {
     }
     return data;
   });
+
+  // OS Permissions Onboarding & Auto-Update Check
+  ipcMain.handle('permissions:status', () => getMediaPermissionsStatus());
+  ipcMain.handle('permissions:request', (_evt, kind: 'camera' | 'microphone') =>
+    requestMediaPermission(kind)
+  );
+  ipcMain.handle('permissions:openSettings', (_evt, kind: MediaPermissionKind) =>
+    openPermissionSettings(kind)
+  );
+  ipcMain.handle('app:checkUpdates', () => checkForAppUpdate(app.getVersion()));
 
   app.on('activate', () => {
     windowManager.createMainWindow();

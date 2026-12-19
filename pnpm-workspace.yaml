@@ -7,3 +7,4 @@ allowBuilds:
   esbuild: true
   workerd: true
   "@esbuild/linux-x64": true
+  electron-winstaller: false

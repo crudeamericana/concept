@@ -10,6 +10,7 @@ import type {
   RecorderPhase,
 } from '@freeloom/shared';
 import { createScreenAndBubbleCompositor, type CompositorHandle } from './compositor.js';
+import { PermissionsBanner } from './PermissionsBanner.js';
 
 interface RecorderViewProps {
   onRecordingSaved: (rec: LocalRecording) => void;
@@ -459,6 +460,7 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <PermissionsBanner />
       <section style={{ border: '1px solid #e5e7eb', borderRadius: 12, padding: 16 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
           <div style={{ display: 'flex', gap: 8 }}>

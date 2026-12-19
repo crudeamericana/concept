@@ -6,6 +6,7 @@ import type {
   RecoverableSession,
   ShareProgressEvent,
   StorageTier,
+  UpdateCheckResult,
 } from '@freeloom/shared';
 import { AiModelsView } from './AiModelsView.js';
 import { EditorView } from './EditorView.js';
@@ -27,6 +28,8 @@ export function App() {
   const [shareProgress, setShareProgress] = useState<Record<string, ShareProgressEvent>>({});
   const [byoConfigured, setByoConfigured] = useState(false);
   const [paidActive, setPaidActive] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
 
   const [showSettings, setShowSettings] = useState(false);
   const [settings, setSettings] = useState<DesktopSettings>({ apiBaseUrl: 'http://localhost:8787' });
@@ -182,6 +185,54 @@ export function App() {
                 : 'FFmpeg not found'
               : 'Checking FFmpeg…'}
           </span>
+          {updateInfo?.updateAvailable && updateInfo.releaseUrl ? (
+            <button
+              type="button"
+              onClick={() => void api?.openExternalUrl(updateInfo.releaseUrl!)}
+              style={{
+                padding: '4px 10px',
+                borderRadius: 6,
+                border: 'none',
+                background: '#166534',
+                color: '#fff',
+                fontWeight: 600,
+                cursor: 'pointer',
+                fontSize: 12,
+              }}
+            >
+              Update v{updateInfo.latestVersion}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={checkingUpdates}
+              onClick={async () => {
+                if (!api) return;
+                setCheckingUpdates(true);
+                try {
+                  setUpdateInfo(await api.checkForUpdates());
+                } finally {
+                  setCheckingUpdates(false);
+                }
+              }}
+              style={{
+                padding: '4px 8px',
+                borderRadius: 6,
+                border: '1px solid #e5e7eb',
+                background: '#fff',
+                color: '#4b5563',
+                cursor: 'pointer',
+                fontSize: 12,
+              }}
+              title="Check GitHub Releases for newer desktop versions"
+            >
+              {checkingUpdates
+                ? 'Checking…'
+                : updateInfo
+                  ? `v${updateInfo.currentVersion} ✓`
+                  : `v${api?.appVersion ?? '0.1.0'}`}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowSettings((prev) => !prev)}

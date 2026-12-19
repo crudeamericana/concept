@@ -1,0 +1,65 @@
+appId: app.freeloom.desktop
+productName: Free Loom
+copyright: Copyright © 2026 Free Loom Contributors
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**
+  - dist-electron/**
+  - package.json
+
+# Optional bundled platform-specific sidecars (LGPL FFmpeg, whisper-cli, llama-cli).
+# Heavy AI model weights are NEVER bundled here; users opt in via the AI Models panel.
+extraResources:
+  - from: resources/bin/${os}-${arch}
+    to: bin/${os}-${arch}
+    filter:
+      - "**/*"
+
+mac:
+  category: public.app-category.productivity
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  notarize: true
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  extendInfo:
+    NSCameraUsageDescription: Free Loom uses your camera for the optional draggable webcam bubble during screen recordings.
+    NSMicrophoneUsageDescription: Free Loom uses your microphone to narrate screen recordings.
+    NSScreenCaptureUsageDescription: Free Loom captures your selected display, window, or region locally on your Mac.
+
+dmg:
+  sign: false
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  signtoolOptions:
+    signingHashAlgorithms:
+      - sha256
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  perMachine: false
+  deleteAppDataOnUninstall: false
+
+publish:
+  provider: github
+  owner: crudeamericana
+  repo: concept
+  releaseType: release

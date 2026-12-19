@@ -8,6 +8,8 @@ dist-electron/
 out/
 release/
 build/
+!apps/desktop/build/
+!apps/desktop/build/**
 .wrangler/
 .vite/
 
