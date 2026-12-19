@@ -141,8 +141,28 @@ export interface DesktopSettings {
   apiBaseUrl: string;
 }
 
+export type PermissionState = 'granted' | 'denied' | 'not-determined' | 'restricted' | 'unknown';
+
+export interface MediaPermissionsStatus {
+  platform: string;
+  screen: PermissionState;
+  camera: PermissionState;
+  microphone: PermissionState;
+  allGranted: boolean;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+  checkedAt: number;
+  error?: string;
+}
+
 export interface DesktopApi {
   platform: string;
+  appVersion: string;
   // Capture & region selection
   listCaptureSources: () => Promise<CaptureSource[]>;
   selectCaptureSource: (sourceId: string, includeSystemAudio: boolean) => Promise<void>;
@@ -222,6 +242,12 @@ export interface DesktopApi {
   signOutAccount: () => Promise<void>;
   startPaidCheckout: () => Promise<{ checkoutUrl: string }>;
   openBillingPortal: () => Promise<{ portalUrl: string }>;
+
+  // OS Permissions Onboarding & Auto-Update Check
+  getPermissionsStatus: () => Promise<MediaPermissionsStatus>;
+  requestMediaPermission: (kind: 'camera' | 'microphone') => Promise<boolean>;
+  openPermissionSettings: (kind: 'screen' | 'camera' | 'microphone') => Promise<void>;
+  checkForUpdates: () => Promise<UpdateCheckResult>;
 
   toMediaUrl: (filePath: string) => string;
 }
