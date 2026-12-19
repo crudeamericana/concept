@@ -10,20 +10,35 @@ import {
   FREE_MAX_EXPIRY_DAYS,
   FREE_MIN_EXPIRY_DAYS,
   InitVideoRequestSchema,
+  PAID_CANCELLATION_GRACE_DAYS,
   RegisterByoRequestSchema,
+  RequestMagicLinkSchema,
   TIER_LIMITS,
+  VerifyMagicLinkSchema,
   type AllowedReaction,
   type InitVideoResponse,
   type PublicVideoPayload,
   type UploadTarget,
 } from '@freeloom/shared';
 import {
+  authenticateBearerUser,
+  formatAccountInfo,
+  generateOpaqueToken,
+  sendMagicLinkEmail,
+  sha256Hex,
+} from './auth.js';
+import {
   createR2PresignedPutUrl,
   signWorkerUploadToken,
   verifyWorkerUploadToken,
 } from './r2Presign.js';
 import { MemoryRateLimiter } from './rateLimit.js';
-import type { CommentRow, ReactionRow, VideoRow, WorkerEnv } from './types.js';
+import {
+  createStripeCheckoutSession,
+  createStripePortalSession,
+  verifyStripeWebhookSignature,
+} from './stripe.js';
+import type { CommentRow, ReactionRow, UserRow, VideoRow, WorkerEnv } from './types.js';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const DEV_UPLOAD_SECRET_FALLBACK = 'freeloom-dev-upload-secret-change-in-prod';
@@ -51,7 +66,10 @@ function getClientIp(reqHeader: (name: string) => string | undefined): string {
   );
 }
 
-function getDerivedCompanionKey(videoObjectKey: string, kind: 'video' | 'thumbnail' | 'transcript'): string {
+function getDerivedCompanionKey(
+  videoObjectKey: string,
+  kind: 'video' | 'thumbnail' | 'transcript'
+): string {
   if (kind === 'video') return videoObjectKey;
   if (kind === 'thumbnail') return videoObjectKey.replace(/\.mp4$/, '.jpg');
   return videoObjectKey.replace(/\.mp4$/, '.json');
@@ -59,6 +77,29 @@ function getDerivedCompanionKey(videoObjectKey: string, kind: 'video' | 'thumbna
 
 function getBucketForTier(env: WorkerEnv, tier: 'free' | 'paid'): R2Bucket {
   return tier === 'paid' ? env.PAID_BUCKET : env.FREE_BUCKET;
+}
+
+function isVideoOwner(
+  video: Pick<VideoRow, 'owner_device_hash' | 'owner_user_id'>,
+  deviceHash: string | null,
+  user: UserRow | null
+): boolean {
+  if (deviceHash && video.owner_device_hash === deviceHash) return true;
+  if (user && video.owner_user_id && video.owner_user_id === user.id) return true;
+  return false;
+}
+
+async function deleteHostedR2Objects(env: WorkerEnv, video: VideoRow): Promise<void> {
+  if ((video.storage_tier !== 'free' && video.storage_tier !== 'paid') || !video.r2_object_key) {
+    return;
+  }
+  const bucket = getBucketForTier(env, video.storage_tier);
+  const keys = [
+    video.r2_object_key,
+    getDerivedCompanionKey(video.r2_object_key, 'thumbnail'),
+    getDerivedCompanionKey(video.r2_object_key, 'transcript'),
+  ];
+  await Promise.all(keys.map((k) => bucket.delete(k).catch(() => undefined)));
 }
 
 async function buildUploadTarget(params: {
@@ -93,7 +134,6 @@ async function buildUploadTarget(params: {
     };
   }
 
-  // Local wrangler dev / Worker-proxied R2 upload fallback using short-lived HMAC token
   const secret = env.UPLOAD_SIGNING_SECRET ?? DEV_UPLOAD_SECRET_FALLBACK;
   const token = await signWorkerUploadToken(secret, videoId, kind, Date.now() + 30 * 60 * 1000);
   return {
@@ -116,6 +156,239 @@ export function createApp() {
     return c.json({ ok: true, service: 'freeloom-api' });
   });
 
+  // ---------------------------------------------------------------------------
+  // Phase 5: Optional Email Magic-Link Auth & $10/mo Stripe Paid Hosting
+  // ---------------------------------------------------------------------------
+
+  app.post('/api/v1/auth/magic-link', async (c) => {
+    const ip = getClientIp((h) => c.req.header(h));
+    if (!limiter.check(`magic:${ip}`, 10, 15 * 60 * 1000)) {
+      return c.json({ error: 'Too many sign-in requests. Try again shortly.' }, 429);
+    }
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = RequestMagicLinkSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid email address' }, 400);
+    }
+
+    const email = parsed.data.email.toLowerCase();
+    const rawToken = generateOpaqueToken(20);
+    const tokenHash = await sha256Hex(rawToken);
+    const now = Date.now();
+    const expiresAt = now + 15 * 60 * 1000;
+
+    await c.env.DB.prepare(
+      `INSERT INTO magic_links (token_hash, email, expires_at, used_at, created_at)
+       VALUES (?, ?, ?, NULL, ?)`
+    )
+      .bind(tokenHash, email, expiresAt, now)
+      .run();
+
+    const sent = await sendMagicLinkEmail(c.env, email, rawToken);
+    const allowDevToken = c.env.ALLOW_DEV_MAGIC_LINK === 'true' || !c.env.RESEND_API_KEY;
+
+    return c.json({
+      ok: true,
+      emailSent: sent,
+      ...(allowDevToken ? { devToken: rawToken } : {}),
+    });
+  });
+
+  app.post('/api/v1/auth/verify', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = VerifyMagicLinkSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid verification token' }, 400);
+    }
+
+    const tokenHash = await sha256Hex(parsed.data.token);
+    const now = Date.now();
+    const link = await c.env.DB.prepare(
+      'SELECT token_hash, email, expires_at, used_at FROM magic_links WHERE token_hash = ?'
+    )
+      .bind(tokenHash)
+      .first<{ token_hash: string; email: string; expires_at: number; used_at: number | null }>();
+
+    if (!link || link.used_at !== null || link.expires_at <= now) {
+      return c.json({ error: 'Verification token is invalid or expired' }, 401);
+    }
+
+    await c.env.DB.prepare('UPDATE magic_links SET used_at = ? WHERE token_hash = ?')
+      .bind(now, tokenHash)
+      .run();
+
+    let user = await c.env.DB.prepare('SELECT * FROM users WHERE email = ?')
+      .bind(link.email)
+      .first<UserRow>();
+
+    if (!user) {
+      const userId = `usr_${nanoid(12)}`;
+      await c.env.DB.prepare(
+        `INSERT INTO users (id, email, plan, stripe_customer_id, stripe_subscription_id, storage_used_bytes, plan_expires_at, created_at)
+         VALUES (?, ?, 'free', NULL, NULL, 0, NULL, ?)`
+      )
+        .bind(userId, link.email, now)
+        .run();
+
+      user = {
+        id: userId,
+        email: link.email,
+        plan: 'free',
+        stripe_customer_id: null,
+        stripe_subscription_id: null,
+        storage_used_bytes: 0,
+        plan_expires_at: null,
+        created_at: now,
+      };
+    }
+
+    const sessionToken = generateOpaqueToken(32);
+    const sessionHash = await sha256Hex(sessionToken);
+    const sessionExpiresAt = now + 30 * MS_PER_DAY;
+    await c.env.DB.prepare(
+      `INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
+       VALUES (?, ?, ?, ?)`
+    )
+      .bind(sessionHash, user.id, sessionExpiresAt, now)
+      .run();
+
+    return c.json({
+      sessionToken,
+      user: formatAccountInfo(user),
+    });
+  });
+
+  app.get('/api/v1/auth/me', async (c) => {
+    const user = await authenticateBearerUser(c.env.DB, c.req.header('authorization'));
+    if (!user) return c.json({ error: 'Unauthorized' }, 401);
+    return c.json(formatAccountInfo(user));
+  });
+
+  app.post('/api/v1/billing/checkout', async (c) => {
+    const user = await authenticateBearerUser(c.env.DB, c.req.header('authorization'));
+    if (!user) return c.json({ error: 'Sign in first to subscribe to Paid Hosting ($10/mo)' }, 401);
+
+    if (!c.env.STRIPE_SECRET_KEY || !c.env.STRIPE_PRICE_ID_PAID_10) {
+      return c.json({ error: 'Stripe billing is not configured on this server' }, 503);
+    }
+
+    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.freeloom.example').replace(/\/$/, '');
+    const session = await createStripeCheckoutSession({
+      stripeSecretKey: c.env.STRIPE_SECRET_KEY,
+      priceId: c.env.STRIPE_PRICE_ID_PAID_10,
+      userId: user.id,
+      email: user.email,
+      customerId: user.stripe_customer_id,
+      successUrl: `${webBase}/?billing=success`,
+      cancelUrl: `${webBase}/?billing=canceled`,
+    });
+
+    return c.json(session);
+  });
+
+  app.post('/api/v1/billing/portal', async (c) => {
+    const user = await authenticateBearerUser(c.env.DB, c.req.header('authorization'));
+    if (!user) return c.json({ error: 'Unauthorized' }, 401);
+    if (!user.stripe_customer_id) {
+      return c.json({ error: 'No active Stripe billing profile found for this account' }, 400);
+    }
+    if (!c.env.STRIPE_SECRET_KEY) {
+      return c.json({ error: 'Stripe billing is not configured on this server' }, 503);
+    }
+
+    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.freeloom.example').replace(/\/$/, '');
+    const portal = await createStripePortalSession({
+      stripeSecretKey: c.env.STRIPE_SECRET_KEY,
+      customerId: user.stripe_customer_id,
+      returnUrl: webBase,
+    });
+    return c.json(portal);
+  });
+
+  app.post('/api/v1/webhooks/stripe', async (c) => {
+    if (!c.env.STRIPE_WEBHOOK_SECRET) {
+      return c.json({ error: 'Stripe webhook secret not configured' }, 503);
+    }
+
+    const rawBody = await c.req.text();
+    const sigOk = await verifyStripeWebhookSignature(
+      rawBody,
+      c.req.header('stripe-signature'),
+      c.env.STRIPE_WEBHOOK_SECRET
+    );
+    if (!sigOk) {
+      return c.json({ error: 'Invalid Stripe signature' }, 400);
+    }
+
+    const event = JSON.parse(rawBody) as {
+      type?: string;
+      data?: {
+        object?: {
+          client_reference_id?: string;
+          customer?: string;
+          subscription?: string;
+          id?: string;
+          status?: string;
+          metadata?: { user_id?: string };
+        };
+      };
+    };
+
+    const obj = event.data?.object;
+    if (!obj) return c.json({ received: true });
+
+    if (event.type === 'checkout.session.completed') {
+      const userId = obj.metadata?.user_id ?? obj.client_reference_id;
+      if (userId) {
+        await c.env.DB.prepare(
+          `UPDATE users
+           SET plan = 'paid', stripe_customer_id = ?, stripe_subscription_id = ?, plan_expires_at = NULL
+           WHERE id = ?`
+        )
+          .bind(obj.customer ?? null, obj.subscription ?? null, userId)
+          .run();
+      }
+    } else if (event.type === 'customer.subscription.deleted') {
+      // Generous 30-day grace period so users can resubscribe or migrate links to BYO
+      const graceEndsAt = Date.now() + PAID_CANCELLATION_GRACE_DAYS * MS_PER_DAY;
+      const customerId = obj.customer ?? null;
+      const subId = obj.id ?? null;
+      if (customerId || subId) {
+        await c.env.DB.prepare(
+          `UPDATE users
+           SET plan = 'grace', plan_expires_at = ?
+           WHERE stripe_customer_id = ? OR stripe_subscription_id = ?`
+        )
+          .bind(graceEndsAt, customerId, subId)
+          .run();
+      }
+    } else if (event.type === 'customer.subscription.updated') {
+      const customerId = obj.customer ?? null;
+      const status = obj.status ?? '';
+      if (customerId && (status === 'active' || status === 'trialing')) {
+        await c.env.DB.prepare(
+          `UPDATE users SET plan = 'paid', plan_expires_at = NULL WHERE stripe_customer_id = ?`
+        )
+          .bind(customerId)
+          .run();
+      } else if (customerId && (status === 'canceled' || status === 'unpaid')) {
+        const graceEndsAt = Date.now() + PAID_CANCELLATION_GRACE_DAYS * MS_PER_DAY;
+        await c.env.DB.prepare(
+          `UPDATE users SET plan = 'grace', plan_expires_at = ? WHERE stripe_customer_id = ?`
+        )
+          .bind(graceEndsAt, customerId)
+          .run();
+      }
+    }
+
+    return c.json({ received: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Video Init, Upload, Complete, Delete & Link-Preserving BYO Migration
+  // ---------------------------------------------------------------------------
+
   app.post('/api/v1/videos/init', async (c) => {
     const deviceHash = getDeviceHash(c.req.header('x-device-hash'));
     if (!deviceHash) {
@@ -134,14 +407,32 @@ export function createApp() {
     }
 
     const data = parsed.data;
+    const authUser = await authenticateBearerUser(c.env.DB, c.req.header('authorization'));
+
     if (data.storageTier === 'paid') {
-      // Paid subscription auth & Stripe validation wired in Phase 5
-      return c.json({ error: 'Paid hosting requires an authenticated paid subscription' }, 401);
+      if (!authUser) {
+        return c.json({ error: 'Sign in to use $10/mo Paid Hosting' }, 401);
+      }
+      if (authUser.plan !== 'paid') {
+        return c.json(
+          { error: 'An active $10/mo Paid Hosting subscription is required for permanent 2K uploads' },
+          402
+        );
+      }
+      if (authUser.storage_used_bytes + data.sizeBytes > TIER_LIMITS.paid.accountSoftCapBytes) {
+        return c.json(
+          {
+            error:
+              'Account fair-use cap (250 GB) reached. Delete old hosted videos or connect BYO storage for unlimited archival hosting.',
+          },
+          413
+        );
+      }
     }
 
     const now = Date.now();
     const expiryDays = parseExpiryDays(c.env.FREE_EXPIRY_DAYS);
-    const expiresAt = now + expiryDays * MS_PER_DAY;
+    const expiresAt = data.storageTier === 'free' ? now + expiryDays * MS_PER_DAY : null;
     const videoId = data.existingVideoId ?? nanoid(10);
     const randomToken = nanoid(12);
     const objectKey = `v/${videoId}/${randomToken}.mp4`;
@@ -151,7 +442,9 @@ export function createApp() {
     const requestOrigin = new URL(c.req.url).origin;
     const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.freeloom.example').replace(/\/$/, '');
     const mediaBase = (
-      c.env.FREE_MEDIA_BASE_URL ?? `${requestOrigin}/api/v1/media/free`
+      data.storageTier === 'paid'
+        ? (c.env.PAID_MEDIA_BASE_URL ?? `${requestOrigin}/api/v1/media/paid`)
+        : (c.env.FREE_MEDIA_BASE_URL ?? `${requestOrigin}/api/v1/media/free`)
     ).replace(/\/$/, '');
 
     const mediaUrl = `${mediaBase}/${objectKey}`;
@@ -159,24 +452,33 @@ export function createApp() {
     const transcriptUrl = data.hasTranscript ? `${mediaBase}/${transcriptKey}` : null;
 
     if (data.existingVideoId) {
-      const existing = await c.env.DB.prepare(
-        'SELECT id, owner_device_hash FROM videos WHERE id = ?'
-      )
+      const existing = await c.env.DB.prepare('SELECT * FROM videos WHERE id = ?')
         .bind(data.existingVideoId)
-        .first<{ id: string; owner_device_hash: string }>();
+        .first<VideoRow>();
 
-      if (!existing || existing.owner_device_hash !== deviceHash) {
-        return c.json({ error: 'Cannot restore video not owned by this device' }, 403);
+      if (!existing || !isVideoOwner(existing, deviceHash, authUser)) {
+        return c.json({ error: 'Cannot restore or upgrade video not owned by this device/account' }, 403);
+      }
+
+      // Clean up old hosted objects if moving tiers or re-uploading
+      await deleteHostedR2Objects(c.env, existing);
+      if (existing.storage_tier === 'paid' && existing.owner_user_id && existing.status === 'active') {
+        await c.env.DB.prepare(
+          'UPDATE users SET storage_used_bytes = MAX(0, storage_used_bytes - ?) WHERE id = ?'
+        )
+          .bind(existing.size_bytes, existing.owner_user_id)
+          .run();
       }
 
       await c.env.DB.prepare(
         `UPDATE videos
-         SET title = ?, duration_ms = ?, width = ?, height = ?, size_bytes = ?,
+         SET owner_user_id = ?, title = ?, duration_ms = ?, width = ?, height = ?, size_bytes = ?,
              storage_tier = ?, media_url = ?, thumbnail_url = ?, r2_object_key = ?,
              transcript_url = ?, status = 'uploading', expires_at = ?
          WHERE id = ?`
       )
         .bind(
+          authUser?.id ?? existing.owner_user_id,
           data.title,
           data.durationMs,
           data.width,
@@ -196,10 +498,11 @@ export function createApp() {
         `INSERT INTO videos (
           id, owner_user_id, owner_device_hash, title, duration_ms, width, height, size_bytes,
           storage_tier, media_url, thumbnail_url, r2_object_key, transcript_url, status, expires_at, created_at
-        ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?)`
       )
         .bind(
           videoId,
+          authUser?.id ?? null,
           deviceHash,
           data.title,
           data.durationMs,
@@ -268,7 +571,6 @@ export function createApp() {
     return c.json(response, 201);
   });
 
-  // HMAC-authenticated direct Worker-to-R2 upload endpoint (local wrangler dev & fallback)
   app.put('/api/v1/uploads/:id/:kind', async (c) => {
     const id = c.req.param('id');
     const kind = c.req.param('kind');
@@ -311,8 +613,9 @@ export function createApp() {
 
   app.post('/api/v1/videos/:id/complete', async (c) => {
     const deviceHash = getDeviceHash(c.req.header('x-device-hash'));
-    if (!deviceHash) {
-      return c.json({ error: 'Missing or invalid x-device-hash header' }, 400);
+    const authUser = await authenticateBearerUser(c.env.DB, c.req.header('authorization'));
+    if (!deviceHash && !authUser) {
+      return c.json({ error: 'Missing ownership header' }, 400);
     }
 
     const id = c.req.param('id');
@@ -328,7 +631,7 @@ export function createApp() {
     if (!row || row.status === 'deleted') {
       return c.json({ error: 'Video not found' }, 404);
     }
-    if (row.owner_device_hash !== deviceHash) {
+    if (!isVideoOwner(row, deviceHash, authUser)) {
       return c.json({ error: 'Forbidden' }, 403);
     }
     if (row.storage_tier === 'byo' || !row.r2_object_key) {
@@ -343,7 +646,6 @@ export function createApp() {
 
     const tierMaxBytes = TIER_LIMITS[row.storage_tier].maxFileSizeBytes;
     if (head.size > tierMaxBytes) {
-      // Immediately purge oversized object from R2 to enforce hard cost caps
       await bucket.delete(row.r2_object_key);
       await c.env.DB.prepare("UPDATE videos SET status = 'deleted' WHERE id = ?").bind(id).run();
       return c.json(
@@ -365,6 +667,14 @@ export function createApp() {
       .bind(head.size, thumbUrl, transcriptUrl, id)
       .run();
 
+    if (row.storage_tier === 'paid' && row.owner_user_id) {
+      await c.env.DB.prepare(
+        'UPDATE users SET storage_used_bytes = storage_used_bytes + ? WHERE id = ?'
+      )
+        .bind(head.size, row.owner_user_id)
+        .run();
+    }
+
     const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.freeloom.example').replace(/\/$/, '');
     return c.json({
       id,
@@ -380,8 +690,9 @@ export function createApp() {
 
   app.delete('/api/v1/videos/:id', async (c) => {
     const deviceHash = getDeviceHash(c.req.header('x-device-hash'));
-    if (!deviceHash) {
-      return c.json({ error: 'Missing or invalid x-device-hash header' }, 400);
+    const authUser = await authenticateBearerUser(c.env.DB, c.req.header('authorization'));
+    if (!deviceHash && !authUser) {
+      return c.json({ error: 'Missing ownership header' }, 400);
     }
 
     const id = c.req.param('id');
@@ -392,25 +703,24 @@ export function createApp() {
     if (!row || row.status === 'deleted') {
       return c.json({ error: 'Video not found' }, 404);
     }
-    if (row.owner_device_hash !== deviceHash) {
+    if (!isVideoOwner(row, deviceHash, authUser)) {
       return c.json({ error: 'Forbidden' }, 403);
     }
 
-    if ((row.storage_tier === 'free' || row.storage_tier === 'paid') && row.r2_object_key) {
-      const bucket = getBucketForTier(c.env, row.storage_tier);
-      const keys = [
-        row.r2_object_key,
-        getDerivedCompanionKey(row.r2_object_key, 'thumbnail'),
-        getDerivedCompanionKey(row.r2_object_key, 'transcript'),
-      ];
-      await Promise.all(keys.map((k) => bucket.delete(k).catch(() => undefined)));
+    await deleteHostedR2Objects(c.env, row);
+    await c.env.DB.prepare("UPDATE videos SET status = 'deleted' WHERE id = ?").bind(id).run();
+
+    if (row.storage_tier === 'paid' && row.owner_user_id && row.status === 'active') {
+      await c.env.DB.prepare(
+        'UPDATE users SET storage_used_bytes = MAX(0, storage_used_bytes - ?) WHERE id = ?'
+      )
+        .bind(row.size_bytes, row.owner_user_id)
+        .run();
     }
 
-    await c.env.DB.prepare("UPDATE videos SET status = 'deleted' WHERE id = ?").bind(id).run();
     return c.json({ ok: true, id, status: 'deleted' });
   });
 
-  // Dev/fallback streaming route for R2 objects when custom media domain is not configured
   app.get('/api/v1/media/:tier/*', async (c) => {
     const tier = c.req.param('tier');
     if (tier !== 'free' && tier !== 'paid') {
@@ -443,6 +753,7 @@ export function createApp() {
       return c.json({ error: 'Missing or invalid x-device-hash header' }, 400);
     }
 
+    const authUser = await authenticateBearerUser(c.env.DB, c.req.header('authorization'));
     const body = await c.req.json().catch(() => null);
     const parsed = RegisterByoRequestSchema.safeParse(body);
     if (!parsed.success) {
@@ -454,14 +765,67 @@ export function createApp() {
     const videoId = data.existingVideoId ?? nanoid(10);
     const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.freeloom.example').replace(/\/$/, '');
 
+    if (data.existingVideoId) {
+      const existing = await c.env.DB.prepare('SELECT * FROM videos WHERE id = ?')
+        .bind(data.existingVideoId)
+        .first<VideoRow>();
+
+      if (!existing || !isVideoOwner(existing, deviceHash, authUser)) {
+        return c.json({ error: 'Cannot migrate video not owned by this device/account' }, 403);
+      }
+
+      // Free hosted R2 objects & reclaim paid storage quota when migrating to BYO
+      await deleteHostedR2Objects(c.env, existing);
+      if (existing.storage_tier === 'paid' && existing.owner_user_id && existing.status === 'active') {
+        await c.env.DB.prepare(
+          'UPDATE users SET storage_used_bytes = MAX(0, storage_used_bytes - ?) WHERE id = ?'
+        )
+          .bind(existing.size_bytes, existing.owner_user_id)
+          .run();
+      }
+
+      await c.env.DB.prepare(
+        `UPDATE videos
+         SET title = ?, duration_ms = ?, width = ?, height = ?, size_bytes = ?,
+             storage_tier = 'byo', media_url = ?, thumbnail_url = ?, r2_object_key = NULL,
+             transcript_url = ?, status = 'active', expires_at = NULL
+         WHERE id = ?`
+      )
+        .bind(
+          data.title,
+          data.durationMs,
+          data.width,
+          data.height,
+          data.sizeBytes,
+          data.mediaUrl,
+          data.thumbnailUrl ?? null,
+          data.transcriptUrl ?? null,
+          videoId
+        )
+        .run();
+
+      return c.json(
+        {
+          id: videoId,
+          shareUrl: `${webBase}/${videoId}`,
+          status: 'active',
+          storageTier: 'byo',
+          expiresAt: null,
+          migrated: true,
+        },
+        200
+      );
+    }
+
     await c.env.DB.prepare(
       `INSERT INTO videos (
         id, owner_user_id, owner_device_hash, title, duration_ms, width, height, size_bytes,
         storage_tier, media_url, thumbnail_url, r2_object_key, transcript_url, status, expires_at, created_at
-      ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 'byo', ?, ?, NULL, ?, 'active', NULL, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'byo', ?, ?, NULL, ?, 'active', NULL, ?)`
     )
       .bind(
         videoId,
+        authUser?.id ?? null,
         deviceHash,
         data.title,
         data.durationMs,
@@ -606,18 +970,21 @@ export function createApp() {
 
   app.delete('/api/v1/videos/:id/comments/:commentId', async (c) => {
     const deviceHash = getDeviceHash(c.req.header('x-device-hash'));
-    if (!deviceHash) {
-      return c.json({ error: 'Missing or invalid x-device-hash header' }, 400);
+    const authUser = await authenticateBearerUser(c.env.DB, c.req.header('authorization'));
+    if (!deviceHash && !authUser) {
+      return c.json({ error: 'Missing ownership header' }, 400);
     }
 
     const id = c.req.param('id');
     const commentId = c.req.param('commentId');
 
-    const video = await c.env.DB.prepare('SELECT id, owner_device_hash FROM videos WHERE id = ?')
+    const video = await c.env.DB.prepare(
+      'SELECT id, owner_device_hash, owner_user_id FROM videos WHERE id = ?'
+    )
       .bind(id)
-      .first<{ id: string; owner_device_hash: string }>();
+      .first<Pick<VideoRow, 'id' | 'owner_device_hash' | 'owner_user_id'>>();
     if (!video) return c.json({ error: 'Video not found' }, 404);
-    if (video.owner_device_hash !== deviceHash) return c.json({ error: 'Forbidden' }, 403);
+    if (!isVideoOwner(video, deviceHash, authUser)) return c.json({ error: 'Forbidden' }, 403);
 
     await c.env.DB.prepare('DELETE FROM comments WHERE id = ? AND video_id = ?')
       .bind(commentId, id)

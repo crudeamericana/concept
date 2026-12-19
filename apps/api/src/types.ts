@@ -14,6 +14,24 @@ export interface WorkerEnv {
   R2_SECRET_ACCESS_KEY?: string;
   // Secret for Worker-proxied upload tokens in local wrangler dev
   UPLOAD_SIGNING_SECRET?: string;
+  // Phase 5: Optional email magic-link & Stripe $10/mo Paid Hosting secrets
+  RESEND_API_KEY?: string;
+  EMAIL_FROM?: string;
+  ALLOW_DEV_MAGIC_LINK?: string;
+  STRIPE_SECRET_KEY?: string;
+  STRIPE_WEBHOOK_SECRET?: string;
+  STRIPE_PRICE_ID_PAID_10?: string;
+}
+
+export interface UserRow {
+  id: string;
+  email: string;
+  plan: 'free' | 'paid' | 'grace';
+  stripe_customer_id: string | null;
+  stripe_subscription_id: string | null;
+  storage_used_bytes: number;
+  plan_expires_at: number | null;
+  created_at: number;
 }
 
 export interface VideoRow {
