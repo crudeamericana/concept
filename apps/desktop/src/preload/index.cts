@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  AiModelDownloadProgress,
   CameraBubbleState,
   CaptureRegion,
   DesktopApi,
@@ -105,6 +106,25 @@ const desktopApi: DesktopApi = {
   openExternalUrl: (url: string) => ipcRenderer.invoke('system:openExternal', url),
   getSettings: () => ipcRenderer.invoke('settings:get'),
   updateSettings: (patch: Partial<DesktopSettings>) => ipcRenderer.invoke('settings:update', patch),
+
+  listAiModels: () => ipcRenderer.invoke('ai:listModels'),
+  probeAiRuntimes: () => ipcRenderer.invoke('ai:probeRuntimes'),
+  downloadAiModel: (modelId: string) => ipcRenderer.invoke('ai:downloadModel', modelId),
+  cancelAiModelDownload: (modelId: string) => ipcRenderer.invoke('ai:cancelDownload', modelId),
+  uninstallAiModel: (modelId: string) => ipcRenderer.invoke('ai:uninstallModel', modelId),
+  onAiModelProgress: (listener: (event: AiModelDownloadProgress) => void) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, event: AiModelDownloadProgress) => {
+      listener(event);
+    };
+    ipcRenderer.on('ai:modelProgress', wrapped);
+    return () => {
+      ipcRenderer.removeListener('ai:modelProgress', wrapped);
+    };
+  },
+  getTranscript: (recordingId: string) => ipcRenderer.invoke('ai:getTranscript', recordingId),
+  transcribeRecording: (recordingId: string, modelId?: string) =>
+    ipcRenderer.invoke('ai:transcribe', recordingId, modelId),
+  suggestAutoTitle: (recordingId: string) => ipcRenderer.invoke('ai:suggestTitle', recordingId),
 
   toMediaUrl: (filePath: string) => `freeloom-media://local?path=${encodeURIComponent(filePath)}`,
 };

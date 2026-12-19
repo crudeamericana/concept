@@ -39,6 +39,14 @@ export function buildAtempoChain(speed: number): string {
   return filters.join(',');
 }
 
+function escapeFfmpegFilterPath(filePath: string): string {
+  // FFmpeg filtergraphs treat backslashes, colons, and single quotes specially
+  return filePath
+    .replaceAll('\\', '/')
+    .replaceAll(':', '\\:')
+    .replaceAll("'", "\\'");
+}
+
 /**
  * Compiles a list of keepSegments + speed + tier scaling into an FFmpeg filter_complex script.
  * Uses 10ms micro fade-in/out on internal cut edges (prevents clicks/pops with 0ms A/V sync drift).
@@ -49,6 +57,7 @@ export function buildEdlFilterScript(params: {
   hasAudio: boolean;
   maxHeight: number | null;
   audioCleanup?: boolean;
+  rnnoiseModelPath?: string | null;
 }): string {
   const segments = normalizeRanges(params.keepSegments);
   if (segments.length === 0) {
@@ -116,8 +125,11 @@ export function buildEdlFilterScript(params: {
     const atempo = buildAtempoChain(params.speed);
     if (atempo) aPost.push(atempo);
     if (params.audioCleanup) {
-      // Phase 4 adds optional RNNoise model; basic highpass + loudness normalization works out-of-the-box
-      aPost.push('highpass=f=80', 'loudnorm=I=-16:TP=-1.5:LRA=11');
+      aPost.push('highpass=f=80');
+      if (params.rnnoiseModelPath) {
+        aPost.push(`arnndn=m='${escapeFfmpegFilterPath(params.rnnoiseModelPath)}'`);
+      }
+      aPost.push('loudnorm=I=-16:TP=-1.5:LRA=11');
     }
 
     if (aPost.length > 0) {
@@ -156,6 +168,7 @@ async function renderSingleEdlPass(params: {
   storageTier: StorageTier;
   fps: number;
   audioCleanup: boolean;
+  rnnoiseModelPath?: string | null;
 }): Promise<string> {
   const limits = TIER_LIMITS[params.storageTier];
   const targetFps = Math.min(params.fps || 30, limits.maxFps);
@@ -168,6 +181,7 @@ async function renderSingleEdlPass(params: {
     hasAudio: params.hasAudio,
     maxHeight: limits.maxHeight,
     audioCleanup: params.audioCleanup,
+    rnnoiseModelPath: params.rnnoiseModelPath,
   });
 
   const scriptPath = path.join(
@@ -255,6 +269,7 @@ export async function exportEdlToFaststartMp4(params: {
   storageTier: StorageTier;
   fps?: number;
   resourcesRoot?: string;
+  rnnoiseModelPath?: string | null;
 }): Promise<SpikeExportResult> {
   const startedAt = Date.now();
   const parsedEdl = ProjectEdlSchema.parse(params.edl);
@@ -265,6 +280,7 @@ export async function exportEdlToFaststartMp4(params: {
     throw new Error('FFmpeg with an H.264 encoder is not available on this machine');
   }
 
+  const usableRnnoisePath = caps.supportsRnnoise ? (params.rnnoiseModelPath ?? null) : null;
   const mediaInfo = await probeMediaInfo(params.inputPath, params.resourcesRoot);
   const fps = params.fps ?? mediaInfo.fps ?? 30;
   let encoderUsed: string;
@@ -281,6 +297,7 @@ export async function exportEdlToFaststartMp4(params: {
       storageTier: params.storageTier,
       fps,
       audioCleanup: parsedEdl.audioCleanup,
+      rnnoiseModelPath: usableRnnoisePath,
     });
   } else {
     // Batched render for very high segment counts (>40 transcript cuts) to keep memory bounded
@@ -340,6 +357,7 @@ export async function exportEdlToFaststartMp4(params: {
         storageTier: params.storageTier,
         fps,
         audioCleanup: parsedEdl.audioCleanup,
+        rnnoiseModelPath: usableRnnoisePath,
       });
     } finally {
       await rm(batchDir, { recursive: true, force: true });

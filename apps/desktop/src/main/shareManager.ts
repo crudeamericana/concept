@@ -1,14 +1,17 @@
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import QRCode from 'qrcode';
-import type {
-  InitVideoResponse,
-  LocalRecording,
-  ShareProgressEvent,
-  ShareRecordingResult,
-  StorageTier,
-  UploadTarget,
+import {
+  remapTranscriptToEditedTimeline,
+  type InitVideoResponse,
+  type LocalRecording,
+  type ShareProgressEvent,
+  type ShareRecordingResult,
+  type StorageTier,
+  type UploadTarget,
 } from '@freeloom/shared';
+import type { AiModelManager } from './aiModelManager.js';
+import { readTranscript } from './aiRunner.js';
 import type { DeviceAuthStore } from './deviceAuth.js';
 import { exportEdlToFaststartMp4, readProjectEdl } from './edlExport.js';
 import type { LibraryDatabase } from './libraryDb.js';
@@ -58,7 +61,8 @@ export class ShareManager {
     private readonly db: LibraryDatabase,
     private readonly auth: DeviceAuthStore,
     private readonly resourcesRoot?: string,
-    private readonly fetchImpl: FetchLike = fetch
+    private readonly fetchImpl: FetchLike = fetch,
+    private readonly aiModels?: AiModelManager
   ) {}
 
   async shareRecording(
@@ -80,9 +84,15 @@ export class ShareManager {
     };
 
     try {
-      // 1. Apply non-destructive project.json EDL (trim, cuts, speed) and export tier-capped faststart MP4
+      // 1. Apply non-destructive project.json EDL (trim, cuts, speed, audio cleanup) and export faststart MP4
       emit({ stage: 'exporting', percent: 10, message: `Exporting edited ${storageTier} faststart MP4…` });
       const edl = await readProjectEdl(rec.localDir, rec.durationMs);
+      const rawTranscript = await readTranscript(rec.localDir);
+      const editedTranscript = rawTranscript
+        ? remapTranscriptToEditedTimeline(rawTranscript, edl)
+        : null;
+      const rnnoiseModelPath = this.aiModels?.getFirstInstalledByKind('denoise')?.localPath ?? null;
+
       const exportPath = path.join(rec.localDir, 'export.mp4');
       const exported = await exportEdlToFaststartMp4({
         inputPath: rec.mediaPath,
@@ -91,6 +101,7 @@ export class ShareManager {
         storageTier,
         fps: rec.fps,
         resourcesRoot: this.resourcesRoot,
+        rnnoiseModelPath,
       });
 
       // 2. Call POST /api/v1/videos/init (reuses existing shareId when restoring expired links)
@@ -118,7 +129,7 @@ export class ShareManager {
           height: storageTier === 'free' ? Math.min(rec.height, 1080) : Math.min(rec.height, 1440),
           sizeBytes: exported.sizeBytes,
           storageTier,
-          hasTranscript: rec.hasTranscript,
+          hasTranscript: editedTranscript !== null && editedTranscript.words.length > 0,
           existingVideoId,
         }),
       });
@@ -162,6 +173,18 @@ export class ShareManager {
         }
       }
 
+      // 3b. Upload EDL-remapped transcript.json if present
+      let uploadedTranscript = false;
+      if (editedTranscript && editedTranscript.words.length > 0 && initData.uploadTargets.transcript) {
+        try {
+          const transcriptBytes = Buffer.from(JSON.stringify(editedTranscript), 'utf8');
+          await putWithRetry(this.fetchImpl, initData.uploadTargets.transcript, transcriptBytes);
+          uploadedTranscript = true;
+        } catch {
+          // Non-fatal: video remains shareable even if transcript upload fails
+        }
+      }
+
       // 4. Upload video MP4
       emit({
         stage: 'uploading_video',
@@ -190,7 +213,7 @@ export class ShareManager {
           body: JSON.stringify({
             actualSizeBytes: (await stat(exported.outputPath)).size,
             hasThumbnail: uploadedThumb,
-            hasTranscript: false,
+            hasTranscript: uploadedTranscript,
           }),
         }
       );

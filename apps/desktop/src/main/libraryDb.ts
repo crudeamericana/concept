@@ -1,7 +1,14 @@
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { LocalRecording, LocalRecordingShare, ShareStatus, StorageTier } from '@freeloom/shared';
+import type {
+  AiModelKind,
+  InstalledAiModel,
+  LocalRecording,
+  LocalRecordingShare,
+  ShareStatus,
+  StorageTier,
+} from '@freeloom/shared';
 
 interface RecordingJoinedRow {
   id: string;
@@ -267,6 +274,98 @@ export class LibraryDatabase {
       );
 
     return this.getRecordingById(recordingId);
+  }
+
+  setHasTranscript(recordingId: string, hasTranscript: boolean): LocalRecording | null {
+    const now = Date.now();
+    this.db
+      .prepare('UPDATE recordings SET has_transcript = ?, updated_at = ? WHERE id = ?')
+      .run(hasTranscript ? 1 : 0, now, recordingId);
+    return this.getRecordingById(recordingId);
+  }
+
+  listInstalledAiModels(): InstalledAiModel[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ai_models ORDER BY installed_at DESC')
+      .all() as unknown as {
+      model_id: string;
+      kind: string;
+      version: string;
+      sha256: string;
+      local_path: string;
+      size_bytes: number;
+      installed_at: number;
+    }[];
+
+    return rows.map((r) => ({
+      modelId: r.model_id,
+      kind: r.kind as AiModelKind,
+      version: r.version,
+      sha256: r.sha256,
+      localPath: r.local_path,
+      sizeBytes: r.size_bytes,
+      installedAt: r.installed_at,
+    }));
+  }
+
+  getInstalledAiModel(modelId: string): InstalledAiModel | null {
+    const row = this.db
+      .prepare('SELECT * FROM ai_models WHERE model_id = ?')
+      .get(modelId) as
+      | {
+          model_id: string;
+          kind: string;
+          version: string;
+          sha256: string;
+          local_path: string;
+          size_bytes: number;
+          installed_at: number;
+        }
+      | undefined;
+
+    if (!row) return null;
+    return {
+      modelId: row.model_id,
+      kind: row.kind as AiModelKind,
+      version: row.version,
+      sha256: row.sha256,
+      localPath: row.local_path,
+      sizeBytes: row.size_bytes,
+      installedAt: row.installed_at,
+    };
+  }
+
+  upsertAiModel(model: InstalledAiModel): InstalledAiModel {
+    this.db
+      .prepare(`
+        INSERT INTO ai_models (
+          model_id, kind, version, sha256, local_path, size_bytes, installed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(model_id) DO UPDATE SET
+          kind = excluded.kind,
+          version = excluded.version,
+          sha256 = excluded.sha256,
+          local_path = excluded.local_path,
+          size_bytes = excluded.size_bytes,
+          installed_at = excluded.installed_at
+      `)
+      .run(
+        model.modelId,
+        model.kind,
+        model.version,
+        model.sha256,
+        model.localPath,
+        model.sizeBytes,
+        model.installedAt
+      );
+    return model;
+  }
+
+  deleteAiModel(modelId: string): boolean {
+    const existing = this.getInstalledAiModel(modelId);
+    if (!existing) return false;
+    this.db.prepare('DELETE FROM ai_models WHERE model_id = ?').run(modelId);
+    return true;
   }
 
   close(): void {

@@ -2,6 +2,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, clipboard, ipcMain, net, protocol, safeStorage, shell } from 'electron';
 import type {
+  AiModelDownloadProgress,
   CameraBubbleState,
   CaptureRegion,
   DesktopSettings,
@@ -12,6 +13,13 @@ import type {
   ShareProgressEvent,
   StorageTier,
 } from '@freeloom/shared';
+import { AiModelManager } from './aiModelManager.js';
+import {
+  probeAiRuntimes,
+  readTranscript,
+  suggestAutoTitleLocal,
+  transcribeWithWhisperCpp,
+} from './aiRunner.js';
 import { listCaptureSources, registerDisplayMediaHandler, setActiveCaptureSelection } from './capture.js';
 import { DeviceAuthStore } from './deviceAuth.js';
 import {
@@ -59,8 +67,9 @@ async function bootstrap(): Promise<void> {
 
   const libraryDb = new LibraryDatabase(path.join(userDataDir, 'library.sqlite'));
   const deviceAuth = new DeviceAuthStore(userDataDir, safeStorage);
+  const aiModelManager = new AiModelManager(path.join(userDataDir, 'models'), libraryDb);
   const recordingManager = new RecordingManager(recordingsRoot, libraryDb, resourcesRoot);
-  const shareManager = new ShareManager(libraryDb, deviceAuth, resourcesRoot);
+  const shareManager = new ShareManager(libraryDb, deviceAuth, resourcesRoot, fetch, aiModelManager);
 
   // Serve local recordings & thumbnails strictly scoped inside recordingsRoot
   protocol.handle('freeloom-media', (request) => {
@@ -193,6 +202,7 @@ async function bootstrap(): Promise<void> {
       if (!rec) throw new Error(`Recording ${recordingId} not found`);
       const edl = await readProjectEdl(rec.localDir, rec.durationMs);
       const outputPath = path.join(rec.localDir, 'export.mp4');
+      const rnnoiseModelPath = aiModelManager.getFirstInstalledByKind('denoise')?.localPath ?? null;
       return exportEdlToFaststartMp4({
         inputPath: rec.mediaPath,
         outputPath,
@@ -200,9 +210,65 @@ async function bootstrap(): Promise<void> {
         storageTier,
         fps: rec.fps,
         resourcesRoot,
+        rnnoiseModelPath,
       });
     }
   );
+
+  // On-Device AI Pack (100% local open models)
+  ipcMain.handle('ai:listModels', () => aiModelManager.listModels());
+  ipcMain.handle('ai:probeRuntimes', () => probeAiRuntimes(resourcesRoot));
+  ipcMain.handle('ai:downloadModel', (_evt, modelId: string) =>
+    aiModelManager.downloadModel(modelId, (progress: AiModelDownloadProgress) => {
+      if (!mainWin.isDestroyed()) {
+        mainWin.webContents.send('ai:modelProgress', progress);
+      }
+    })
+  );
+  ipcMain.handle('ai:cancelDownload', (_evt, modelId: string) => {
+    aiModelManager.cancelDownload(modelId);
+  });
+  ipcMain.handle('ai:uninstallModel', (_evt, modelId: string) =>
+    aiModelManager.uninstallModel(modelId)
+  );
+  ipcMain.handle('ai:getTranscript', async (_evt, recordingId: string) => {
+    const rec = libraryDb.getRecordingById(recordingId);
+    if (!rec) return null;
+    return readTranscript(rec.localDir);
+  });
+  ipcMain.handle('ai:transcribe', async (_evt, recordingId: string, modelId?: string) => {
+    const rec = libraryDb.getRecordingById(recordingId);
+    if (!rec) throw new Error(`Recording ${recordingId} not found`);
+
+    const installed = modelId
+      ? libraryDb.getInstalledAiModel(modelId)
+      : aiModelManager.getFirstInstalledByKind('stt');
+    if (!installed) {
+      throw new Error(
+        'No local Whisper model installed. Open the AI Models tab to download Whisper Base (English) or Whisper Small.'
+      );
+    }
+
+    const transcript = await transcribeWithWhisperCpp({
+      mediaPath: rec.mediaPath,
+      localDir: rec.localDir,
+      modelId: installed.modelId,
+      modelPath: installed.localPath,
+      resourcesRoot,
+    });
+    libraryDb.setHasTranscript(rec.id, transcript.words.length > 0);
+    return transcript;
+  });
+  ipcMain.handle('ai:suggestTitle', async (_evt, recordingId: string) => {
+    const rec = libraryDb.getRecordingById(recordingId);
+    if (!rec) throw new Error(`Recording ${recordingId} not found`);
+    const transcript = await readTranscript(rec.localDir);
+    if (!transcript || transcript.words.length === 0) {
+      throw new Error('Generate a local transcript first before auto-titling.');
+    }
+    const llamaModelPath = aiModelManager.getFirstInstalledByKind('title')?.localPath ?? null;
+    return suggestAutoTitleLocal({ transcript, llamaModelPath, resourcesRoot });
+  });
 
   ipcMain.handle(
     'share:recording',
