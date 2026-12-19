@@ -132,6 +132,29 @@ export const CreateReportRequestSchema = z.object({
 
 export type CreateReportRequest = z.infer<typeof CreateReportRequestSchema>;
 
+export const RequestMagicLinkSchema = z.object({
+  email: z.string().trim().email().max(254),
+});
+
+export type RequestMagicLinkRequest = z.infer<typeof RequestMagicLinkSchema>;
+
+export const VerifyMagicLinkSchema = z.object({
+  token: z.string().trim().min(16).max(256),
+});
+
+export type VerifyMagicLinkRequest = z.infer<typeof VerifyMagicLinkSchema>;
+
+export type UserPlan = 'free' | 'paid' | 'grace';
+
+export interface UserAccountInfo {
+  id: string;
+  email: string;
+  plan: UserPlan;
+  storageUsedBytes: number;
+  storageSoftCapBytes: number;
+  planExpiresAt: number | null;
+}
+
 export interface UploadTarget {
   url: string;
   method: 'PUT';

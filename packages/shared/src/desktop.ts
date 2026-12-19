@@ -1,4 +1,6 @@
 import type { AiModelDownloadProgress, AiModelStatus, AiRuntimeStatus } from './ai.js';
+import type { UserAccountInfo } from './api.js';
+import type { ByoConfigInput, ByoConnectionTestResult, ByoPublicConfig } from './byo.js';
 import type { ShareStatus, StorageTier } from './constants.js';
 import type { ProjectEdl } from './edl.js';
 import type { Transcript } from './transcript.js';
@@ -206,6 +208,20 @@ export interface DesktopApi {
   getTranscript: (recordingId: string) => Promise<Transcript | null>;
   transcribeRecording: (recordingId: string, modelId?: string) => Promise<Transcript>;
   suggestAutoTitle: (recordingId: string) => Promise<{ title: string; source: 'llm' | 'extractive' }>;
+
+  // BYO Storage (credentials stay strictly in OS Keychain)
+  getByoConfig: () => Promise<ByoPublicConfig>;
+  saveByoConfig: (input: ByoConfigInput) => Promise<ByoPublicConfig>;
+  clearByoConfig: () => Promise<ByoPublicConfig>;
+  testByoConnection: (input?: ByoConfigInput) => Promise<ByoConnectionTestResult>;
+
+  // Optional Account & $10/mo Paid Hosting
+  requestMagicLink: (email: string) => Promise<{ ok: boolean; devToken?: string }>;
+  verifyMagicLink: (token: string) => Promise<UserAccountInfo>;
+  getAccountInfo: () => Promise<UserAccountInfo | null>;
+  signOutAccount: () => Promise<void>;
+  startPaidCheckout: () => Promise<{ checkoutUrl: string }>;
+  openBillingPortal: () => Promise<{ portalUrl: string }>;
 
   toMediaUrl: (filePath: string) => string;
 }
