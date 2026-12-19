@@ -5,8 +5,12 @@ import {
   computeEditedDurationMs,
   computeLibraryStatusBadge,
   detectFillerAndPauseIntervals,
+  findNextKeptTimeMs,
   isValidByoPublicUrl,
+  removeSegmentAt,
+  splitSegmentAt,
   subtractExcludedIntervals,
+  trimEdlBounds,
 } from '../index.js';
 
 describe('EDL utilities', () => {
@@ -26,6 +30,40 @@ describe('EDL utilities', () => {
     ]);
     // 6500ms kept at 1.25x => 5200ms
     expect(computeEditedDurationMs({ keepSegments: kept, speed: 1.25 })).toBe(5200);
+  });
+
+  it('supports splitting, removing segments, trimming outer bounds, and cut-skipping playback', () => {
+    const split = splitSegmentAt([{ startMs: 0, endMs: 10000 }], 4000);
+    expect(split).toEqual([
+      { startMs: 0, endMs: 4000 },
+      { startMs: 4000, endMs: 10000 },
+    ]);
+
+    const splitAgain = splitSegmentAt(split, 6000);
+    // Remove middle segment [4000..6000]
+    const afterCut = removeSegmentAt(splitAgain, 1);
+    expect(afterCut).toEqual([
+      { startMs: 0, endMs: 4000 },
+      { startMs: 6000, endMs: 10000 },
+    ]);
+
+    // Trim outer bounds [1000..9000] while preserving middle cut
+    const trimmed = trimEdlBounds(afterCut, 1000, 9000);
+    expect(trimmed).toEqual([
+      { startMs: 1000, endMs: 4000 },
+      { startMs: 6000, endMs: 9000 },
+    ]);
+
+    // Real-time cut-skipping lookup
+    expect(findNextKeptTimeMs(trimmed, 200)).toBe(1000);
+    expect(findNextKeptTimeMs(trimmed, 2500)).toBeNull();
+    expect(findNextKeptTimeMs(trimmed, 4500)).toBe(6000);
+    expect(findNextKeptTimeMs(trimmed, 9200)).toBe('end');
+
+    // Never removes the final remaining segment
+    expect(removeSegmentAt([{ startMs: 1000, endMs: 3000 }], 0)).toEqual([
+      { startMs: 1000, endMs: 3000 },
+    ]);
   });
 });
 

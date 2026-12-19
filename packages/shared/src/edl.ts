@@ -94,3 +94,82 @@ export function computeEditedDurationMs(edl: Pick<ProjectEdl, 'keepSegments' | '
   );
   return Math.round(rawKeptMs / edl.speed);
 }
+
+/**
+ * Clamps all keepSegments to [trimStartMs, trimEndMs], preserving internal cuts.
+ */
+export function trimEdlBounds(
+  keepSegments: readonly TimeRange[],
+  trimStartMs: number,
+  trimEndMs: number,
+  minSegmentMs = 100
+): TimeRange[] {
+  const start = Math.max(0, Math.round(trimStartMs));
+  const end = Math.round(trimEndMs);
+  if (end - start < minSegmentMs) return normalizeRanges(keepSegments);
+
+  const clamped: TimeRange[] = [];
+  for (const seg of normalizeRanges(keepSegments)) {
+    const s = Math.max(seg.startMs, start);
+    const e = Math.min(seg.endMs, end);
+    if (e - s >= minSegmentMs) {
+      clamped.push({ startMs: s, endMs: e });
+    }
+  }
+  return clamped.length > 0 ? clamped : [{ startMs: start, endMs: end }];
+}
+
+/**
+ * Splits a kept segment containing `splitMs` into two adjacent segments so either half can be cut.
+ * Does not merge adjacent segments back together, preserving the explicit split boundary.
+ */
+export function splitSegmentAt(
+  keepSegments: readonly TimeRange[],
+  splitMs: number,
+  minPieceMs = 150
+): TimeRange[] {
+  const target = Math.round(splitMs);
+  const out: TimeRange[] = [];
+
+  for (const seg of keepSegments) {
+    if (target - seg.startMs >= minPieceMs && seg.endMs - target >= minPieceMs) {
+      out.push({ startMs: seg.startMs, endMs: target });
+      out.push({ startMs: target, endMs: seg.endMs });
+    } else {
+      out.push({ ...seg });
+    }
+  }
+  return out;
+}
+
+/**
+ * Removes a single segment by index, keeping at least 1 segment so the EDL stays valid.
+ */
+export function removeSegmentAt(keepSegments: readonly TimeRange[], index: number): TimeRange[] {
+  if (keepSegments.length <= 1 || index < 0 || index >= keepSegments.length) {
+    return keepSegments.map((s) => ({ ...s }));
+  }
+  return keepSegments.filter((_, i) => i !== index).map((s) => ({ ...s }));
+}
+
+/**
+ * Given a raw playback position in the master video, returns:
+ * - `null` if `currentMs` is inside a kept segment (continue playing normally)
+ * - the next kept segment's `startMs` if `currentMs` falls inside a cut region
+ * - `'end'` if `currentMs` is past the final kept segment (pause/end preview)
+ */
+export function findNextKeptTimeMs(
+  keepSegments: readonly TimeRange[],
+  currentMs: number
+): number | 'end' | null {
+  const ordered = [...keepSegments].sort((a, b) => a.startMs - b.startMs);
+  for (const seg of ordered) {
+    if (currentMs >= seg.startMs && currentMs < seg.endMs) {
+      return null;
+    }
+    if (currentMs < seg.startMs) {
+      return seg.startMs;
+    }
+  }
+  return 'end';
+}

@@ -1,4 +1,5 @@
 import type { ShareStatus, StorageTier } from './constants.js';
+import type { ProjectEdl } from './edl.js';
 
 export type CaptureMode = 'screen' | 'window' | 'region';
 export type CountdownSeconds = 0 | 3 | 5;
@@ -172,11 +173,18 @@ export interface DesktopApi {
   recoverSession: (sessionId: string) => Promise<LocalRecording>;
   discardRecoverableSession: (sessionId: string) => Promise<void>;
 
-  // Local Library & Instant Sharing
+  // Local Library, Local Editor & Instant Sharing
   listRecordings: (search?: string) => Promise<LocalRecording[]>;
   renameRecording: (id: string, title: string) => Promise<LocalRecording | null>;
   deleteRecording: (id: string) => Promise<boolean>;
   revealRecordingInFolder: (id: string) => Promise<void>;
+  getProjectEdl: (recordingId: string) => Promise<ProjectEdl>;
+  saveProjectEdl: (recordingId: string, edl: ProjectEdl) => Promise<LocalRecording | null>;
+  getWaveformPeaks: (recordingId: string, bucketCount?: number) => Promise<number[]>;
+  exportEditedRecording: (
+    recordingId: string,
+    storageTier: StorageTier
+  ) => Promise<SpikeExportResult>;
   shareRecording: (recordingId: string, storageTier: StorageTier) => Promise<ShareRecordingResult>;
   unpublishRecording: (recordingId: string) => Promise<LocalRecording | null>;
   generateQrSvg: (url: string) => Promise<string>;
