@@ -15,3 +15,10 @@ A local-first desktop screen + camera recorder for **Windows and macOS** that gi
 - **[Product Spec](./docs/PRODUCT_SPEC.md)** — Vision, target users, core flow, v1 scope, storage tiers, and success criteria.
 - **[Technical Architecture](./docs/ARCHITECTURE.md)** — System diagram, Electron vs. Tauri analysis, capture/editing pipeline, optional on-device AI models, Cloudflare Workers/D1/R2 + BYO design, security, and unit economics.
 - **[v1 Implementation Plan](./docs/IMPLEMENTATION_PLAN.md)** — Monorepo blueprint, phased 10-week roadmap, technical spikes, and risk mitigations.
+
+## Quick Start (Phase 0)
+
+```bash
+pnpm install
+pnpm verify:phase0   # builds, typechecks, and runs unit + FFmpeg faststart tests across all workspaces
+```

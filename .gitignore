@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+dist-electron/
+out/
+release/
+build/
+.wrangler/
+.vite/
+
+# Local data & env
+.env
+.env.local
+.env.*.local
+.dev.vars
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.log
+tmp/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
