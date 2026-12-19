@@ -6,7 +6,9 @@ import {
   computeLibraryStatusBadge,
   detectFillerAndPauseIntervals,
   findNextKeptTimeMs,
+  generateExtractiveTitle,
   isValidByoPublicUrl,
+  remapTranscriptToEditedTimeline,
   removeSegmentAt,
   splitSegmentAt,
   subtractExcludedIntervals,
@@ -85,6 +87,50 @@ describe('Transcript filler and pause detection', () => {
       { startMs: 3100, endMs: 3500 },
     ]);
     expect(detected.pauseIntervals).toEqual([{ startMs: 1350, endMs: 2850 }]);
+  });
+
+  it('generates clean extractive auto-titles stripping greetings and filler words', () => {
+    const title = generateExtractiveTitle({
+      words: [
+        { id: '1', text: 'Hey', startMs: 0, endMs: 200 },
+        { id: '2', text: 'everyone,', startMs: 200, endMs: 500 },
+        { id: '3', text: 'um', startMs: 550, endMs: 700 },
+        { id: '4', text: 'fixing', startMs: 800, endMs: 1100 },
+        { id: '5', text: 'the', startMs: 1100, endMs: 1200 },
+        { id: '6', text: 'checkout', startMs: 1250, endMs: 1600 },
+        { id: '7', text: 'timeout', startMs: 1650, endMs: 2000 },
+        { id: '8', text: 'bug.', startMs: 2050, endMs: 2400 },
+        { id: '9', text: 'Next', startMs: 2500, endMs: 2800 },
+      ],
+    });
+    expect(title).toBe('Fixing the checkout timeout bug');
+  });
+
+  it('remaps kept transcript word timestamps onto trimmed, cut, and speed-adjusted EDL timeline', () => {
+    const transcript = {
+      version: 1 as const,
+      language: 'en',
+      modelId: 'whisper-base-en',
+      words: [
+        { id: 'w1', text: 'Intro', startMs: 100, endMs: 400 }, // trimmed out
+        { id: 'w2', text: 'Keep1', startMs: 1000, endMs: 1500 }, // in seg 1 [1000..2000] => raw 0..500 => /1.25 = 0..400
+        { id: 'w3', text: 'Um', startMs: 2200, endMs: 2600 }, // cut out
+        { id: 'w4', text: 'Keep2', startMs: 3500, endMs: 4000 }, // in seg 2 [3000..4000] => raw 1500..2000 => /1.25 = 1200..1600
+      ],
+    };
+
+    const remapped = remapTranscriptToEditedTimeline(transcript, {
+      keepSegments: [
+        { startMs: 1000, endMs: 2000 },
+        { startMs: 3000, endMs: 4000 },
+      ],
+      speed: 1.25,
+    });
+
+    expect(remapped.words).toEqual([
+      { id: 'w2', text: 'Keep1', startMs: 0, endMs: 400 },
+      { id: 'w4', text: 'Keep2', startMs: 1200, endMs: 1600 },
+    ]);
   });
 });
 

@@ -1,5 +1,7 @@
+import type { AiModelDownloadProgress, AiModelStatus, AiRuntimeStatus } from './ai.js';
 import type { ShareStatus, StorageTier } from './constants.js';
 import type { ProjectEdl } from './edl.js';
+import type { Transcript } from './transcript.js';
 
 export type CaptureMode = 'screen' | 'window' | 'region';
 export type CountdownSeconds = 0 | 3 | 5;
@@ -193,5 +195,17 @@ export interface DesktopApi {
   openExternalUrl: (url: string) => Promise<void>;
   getSettings: () => Promise<DesktopSettings>;
   updateSettings: (patch: Partial<DesktopSettings>) => Promise<DesktopSettings>;
+
+  // On-Device AI Pack (100% local open models)
+  listAiModels: () => Promise<AiModelStatus[]>;
+  probeAiRuntimes: () => Promise<AiRuntimeStatus>;
+  downloadAiModel: (modelId: string) => Promise<AiModelStatus>;
+  cancelAiModelDownload: (modelId: string) => Promise<void>;
+  uninstallAiModel: (modelId: string) => Promise<boolean>;
+  onAiModelProgress: (listener: (event: AiModelDownloadProgress) => void) => () => void;
+  getTranscript: (recordingId: string) => Promise<Transcript | null>;
+  transcribeRecording: (recordingId: string, modelId?: string) => Promise<Transcript>;
+  suggestAutoTitle: (recordingId: string) => Promise<{ title: string; source: 'llm' | 'extractive' }>;
+
   toMediaUrl: (filePath: string) => string;
 }
