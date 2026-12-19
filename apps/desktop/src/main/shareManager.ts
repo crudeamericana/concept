@@ -10,7 +10,7 @@ import type {
   UploadTarget,
 } from '@freeloom/shared';
 import type { DeviceAuthStore } from './deviceAuth.js';
-import { exportFaststartMp4 } from './ffmpeg.js';
+import { exportEdlToFaststartMp4, readProjectEdl } from './edlExport.js';
 import type { LibraryDatabase } from './libraryDb.js';
 
 type FetchLike = typeof fetch;
@@ -80,13 +80,18 @@ export class ShareManager {
     };
 
     try {
-      // 1. Export tier-capped faststart MP4
-      emit({ stage: 'exporting', percent: 10, message: `Preparing ${storageTier} faststart MP4…` });
+      // 1. Apply non-destructive project.json EDL (trim, cuts, speed) and export tier-capped faststart MP4
+      emit({ stage: 'exporting', percent: 10, message: `Exporting edited ${storageTier} faststart MP4…` });
+      const edl = await readProjectEdl(rec.localDir, rec.durationMs);
       const exportPath = path.join(rec.localDir, 'export.mp4');
-      const exported = await exportFaststartMp4(
-        { inputPath: rec.mediaPath, outputPath: exportPath, storageTier, fps: rec.fps },
-        this.resourcesRoot
-      );
+      const exported = await exportEdlToFaststartMp4({
+        inputPath: rec.mediaPath,
+        outputPath: exportPath,
+        edl,
+        storageTier,
+        fps: rec.fps,
+        resourcesRoot: this.resourcesRoot,
+      });
 
       // 2. Call POST /api/v1/videos/init (reuses existing shareId when restoring expired links)
       emit({ stage: 'initializing', percent: 30, message: 'Creating instant share link…' });
@@ -108,7 +113,7 @@ export class ShareManager {
         },
         body: JSON.stringify({
           title: rec.title,
-          durationMs: rec.durationMs,
+          durationMs: exported.durationMs || rec.durationMs,
           width: rec.width,
           height: storageTier === 'free' ? Math.min(rec.height, 1080) : Math.min(rec.height, 1440),
           sizeBytes: exported.sizeBytes,

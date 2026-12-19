@@ -7,12 +7,19 @@ import type {
   DesktopSettings,
   FinalizeRecordingInput,
   HudAction,
+  ProjectEdl,
   RecorderHudState,
   ShareProgressEvent,
   StorageTier,
 } from '@freeloom/shared';
 import { listCaptureSources, registerDisplayMediaHandler, setActiveCaptureSelection } from './capture.js';
 import { DeviceAuthStore } from './deviceAuth.js';
+import {
+  exportEdlToFaststartMp4,
+  extractWaveformPeaks,
+  readProjectEdl,
+  writeProjectEdl,
+} from './edlExport.js';
 import { exportFaststartMp4, probeFfmpeg } from './ffmpeg.js';
 import { LibraryDatabase } from './libraryDb.js';
 import { RecordingManager } from './recordingManager.js';
@@ -161,6 +168,41 @@ async function bootstrap(): Promise<void> {
       shell.showItemInFolder(rec.mediaPath);
     }
   });
+
+  // Local non-destructive Editor (project.json EDL, waveform peaks, edited MP4 export)
+  ipcMain.handle('editor:getEdl', async (_evt, recordingId: string) => {
+    const rec = libraryDb.getRecordingById(recordingId);
+    if (!rec) throw new Error(`Recording ${recordingId} not found`);
+    return readProjectEdl(rec.localDir, rec.durationMs);
+  });
+  ipcMain.handle('editor:saveEdl', async (_evt, recordingId: string, edl: ProjectEdl) => {
+    const rec = libraryDb.getRecordingById(recordingId);
+    if (!rec) return null;
+    const hash = await writeProjectEdl(rec.localDir, edl);
+    return libraryDb.updateEdlHash(recordingId, hash);
+  });
+  ipcMain.handle('editor:waveform', async (_evt, recordingId: string, bucketCount?: number) => {
+    const rec = libraryDb.getRecordingById(recordingId);
+    if (!rec) return [];
+    return extractWaveformPeaks(rec.mediaPath, bucketCount ?? 120, resourcesRoot);
+  });
+  ipcMain.handle(
+    'editor:export',
+    async (_evt, recordingId: string, storageTier: StorageTier) => {
+      const rec = libraryDb.getRecordingById(recordingId);
+      if (!rec) throw new Error(`Recording ${recordingId} not found`);
+      const edl = await readProjectEdl(rec.localDir, rec.durationMs);
+      const outputPath = path.join(rec.localDir, 'export.mp4');
+      return exportEdlToFaststartMp4({
+        inputPath: rec.mediaPath,
+        outputPath,
+        edl,
+        storageTier,
+        fps: rec.fps,
+        resourcesRoot,
+      });
+    }
+  );
 
   ipcMain.handle(
     'share:recording',

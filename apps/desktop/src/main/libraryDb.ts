@@ -219,6 +219,14 @@ export class LibraryDatabase {
     return this.getRecordingById(id);
   }
 
+  updateEdlHash(id: string, edlHash: string): LocalRecording | null {
+    const now = Date.now();
+    this.db
+      .prepare('UPDATE recordings SET edl_hash = ?, updated_at = ? WHERE id = ?')
+      .run(edlHash, now, id);
+    return this.getRecordingById(id);
+  }
+
   deleteRecording(id: string): LocalRecording | null {
     const existing = this.getRecordingById(id);
     if (!existing) return null;

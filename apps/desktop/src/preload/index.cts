@@ -6,6 +6,7 @@ import type {
   DesktopSettings,
   FinalizeRecordingInput,
   HudAction,
+  ProjectEdl,
   RecorderHudState,
   ShareProgressEvent,
   StorageTier,
@@ -78,6 +79,14 @@ const desktopApi: DesktopApi = {
   renameRecording: (id: string, title: string) => ipcRenderer.invoke('library:rename', id, title),
   deleteRecording: (id: string) => ipcRenderer.invoke('library:delete', id),
   revealRecordingInFolder: (id: string) => ipcRenderer.invoke('library:reveal', id),
+
+  getProjectEdl: (recordingId: string) => ipcRenderer.invoke('editor:getEdl', recordingId),
+  saveProjectEdl: (recordingId: string, edl: ProjectEdl) =>
+    ipcRenderer.invoke('editor:saveEdl', recordingId, edl),
+  getWaveformPeaks: (recordingId: string, bucketCount?: number) =>
+    ipcRenderer.invoke('editor:waveform', recordingId, bucketCount),
+  exportEditedRecording: (recordingId: string, storageTier: StorageTier) =>
+    ipcRenderer.invoke('editor:export', recordingId, storageTier),
 
   shareRecording: (recordingId: string, storageTier: StorageTier) =>
     ipcRenderer.invoke('share:recording', recordingId, storageTier),
