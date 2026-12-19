@@ -1,0 +1,463 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  PLAYBACK_SPEEDS,
+  computeLibraryStatusBadge,
+  type LocalRecording,
+  type PlaybackSpeed,
+  type RecoverableSession,
+} from '@freeloom/shared';
+
+interface LibraryViewProps {
+  recordings: LocalRecording[];
+  recoverable: RecoverableSession[];
+  selectedId: string | null;
+  search: string;
+  onSearchChange: (value: string) => void;
+  onSelect: (id: string | null) => void;
+  onRename: (id: string, title: string) => Promise<void>;
+  onDelete: (id: string) => Promise<void>;
+  onReveal: (id: string) => Promise<void>;
+  onRecover: (sessionId: string) => Promise<void>;
+  onDiscardRecoverable: (sessionId: string) => Promise<void>;
+  onNewRecording: () => void;
+}
+
+function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function badgeColors(kind: ReturnType<typeof computeLibraryStatusBadge>['kind']): {
+  bg: string;
+  fg: string;
+} {
+  switch (kind) {
+    case 'paid':
+      return { bg: '#ede9fe', fg: '#5b21b6' };
+    case 'byo':
+      return { bg: '#dcfce7', fg: '#166534' };
+    case 'free_hosted':
+      return { bg: '#dbeafe', fg: '#1d4ed8' };
+    case 'expiring_soon':
+      return { bg: '#fef3c7', fg: '#92400e' };
+    case 'expired':
+      return { bg: '#fee2e2', fg: '#991b1b' };
+    case 'uploading':
+      return { bg: '#e0f2fe', fg: '#0369a1' };
+    default:
+      return { bg: '#f3f4f6', fg: '#374151' };
+  }
+}
+
+export function LibraryView(props: LibraryViewProps) {
+  const api = window.freeloom;
+  const selected = props.recordings.find((r) => r.id === props.selectedId) ?? null;
+  const [editingTitleId, setEditingTitleId] = useState<string | null>(null);
+  const [draftTitle, setDraftTitle] = useState('');
+  const [speed, setSpeed] = useState<PlaybackSpeed>(1);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = speed;
+    }
+  }, [speed, selected?.id]);
+
+  async function commitRename(id: string) {
+    const clean = draftTitle.trim();
+    setEditingTitleId(null);
+    if (clean) {
+      await props.onRename(id, clean);
+    }
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {props.recoverable.length > 0 && (
+        <section
+          style={{
+            background: '#fffbeb',
+            border: '1px solid #f59e0b',
+            borderRadius: 10,
+            padding: 14,
+          }}
+        >
+          <strong style={{ color: '#92400e', fontSize: 14 }}>
+            Unsaved recordings detected ({props.recoverable.length})
+          </strong>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+            {props.recoverable.map((item) => (
+              <div
+                key={item.sessionId}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  fontSize: 13,
+                }}
+              >
+                <span>
+                  Session <code>{item.sessionId}</code> · {item.segmentCount} segment(s) ·{' '}
+                  {formatBytes(item.totalSizeBytes)}
+                </span>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    disabled={busyId === item.sessionId}
+                    onClick={async () => {
+                      setBusyId(item.sessionId);
+                      try {
+                        await props.onRecover(item.sessionId);
+                      } finally {
+                        setBusyId(null);
+                      }
+                    }}
+                    style={{
+                      background: '#2563eb',
+                      color: '#fff',
+                      border: 'none',
+                      borderRadius: 6,
+                      padding: '5px 10px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {busyId === item.sessionId ? 'Recovering…' : 'Recover'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyId === item.sessionId}
+                    onClick={() => void props.onDiscardRecoverable(item.sessionId)}
+                    style={{
+                      background: '#fff',
+                      color: '#6b7280',
+                      border: '1px solid #d1d5db',
+                      borderRadius: 6,
+                      padding: '5px 10px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Discard
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {selected && (
+        <section
+          style={{
+            border: '1px solid #e5e7eb',
+            borderRadius: 12,
+            padding: 16,
+            background: '#fafafa',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              marginBottom: 12,
+              gap: 12,
+            }}
+          >
+            <div>
+              <h2 style={{ margin: 0, fontSize: 18 }}>{selected.title}</h2>
+              <div style={{ fontSize: 12, color: '#6b7280', marginTop: 2 }}>
+                {selected.width}×{selected.height} · {formatDuration(selected.durationMs)} ·{' '}
+                {formatBytes(selected.sizeBytes)} · Local copy preserved
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => void props.onReveal(selected.id)}
+                style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
+              >
+                Reveal in Folder
+              </button>
+              <button
+                type="button"
+                onClick={() => props.onSelect(null)}
+                style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
+              >
+                Close Player
+              </button>
+            </div>
+          </div>
+
+          {api && (
+            <video
+              ref={videoRef}
+              key={selected.id}
+              src={api.toMediaUrl(selected.mediaPath)}
+              poster={selected.thumbnailPath ? api.toMediaUrl(selected.thumbnailPath) : undefined}
+              controls
+              playsInline
+              style={{ width: '100%', maxHeight: 460, borderRadius: 10, background: '#000' }}
+            />
+          )}
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 }}>
+            <div style={{ fontSize: 13, color: '#4b5563' }}>
+              Instant Share &amp; Local Editor arrive in Phases 2–3.
+            </div>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <span style={{ fontSize: 12, color: '#6b7280' }}>Speed:</span>
+              {PLAYBACK_SPEEDS.map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  onClick={() => setSpeed(s)}
+                  style={{
+                    padding: '4px 8px',
+                    borderRadius: 6,
+                    border: '1px solid #d1d5db',
+                    background: speed === s ? '#111827' : '#fff',
+                    color: speed === s ? '#fff' : '#111827',
+                    cursor: 'pointer',
+                    fontSize: 12,
+                  }}
+                >
+                  {s}x
+                </button>
+              ))}
+            </div>
+          </div>
+        </section>
+      )}
+
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+        <input
+          type="search"
+          value={props.search}
+          onChange={(e) => props.onSearchChange(e.target.value)}
+          placeholder="Search local recordings…"
+          style={{
+            flex: 1,
+            maxWidth: 360,
+            padding: '8px 12px',
+            borderRadius: 8,
+            border: '1px solid #d1d5db',
+            fontSize: 14,
+          }}
+        />
+        <button
+          type="button"
+          onClick={props.onNewRecording}
+          style={{
+            padding: '8px 16px',
+            borderRadius: 8,
+            border: 'none',
+            background: '#dc2626',
+            color: '#fff',
+            fontWeight: 600,
+            cursor: 'pointer',
+          }}
+        >
+          + New Recording
+        </button>
+      </div>
+
+      {props.recordings.length === 0 ? (
+        <div
+          style={{
+            textAlign: 'center',
+            padding: '48px 24px',
+            border: '1px dashed #d1d5db',
+            borderRadius: 12,
+            color: '#6b7280',
+          }}
+        >
+          <p style={{ margin: '0 0 12px', fontSize: 15 }}>
+            {props.search ? 'No recordings match your search.' : 'Your local library is empty.'}
+          </p>
+          {!props.search && (
+            <button
+              type="button"
+              onClick={props.onNewRecording}
+              style={{
+                padding: '8px 16px',
+                borderRadius: 8,
+                border: 'none',
+                background: '#111827',
+                color: '#fff',
+                cursor: 'pointer',
+              }}
+            >
+              Record your first video
+            </button>
+          )}
+        </div>
+      ) : (
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))',
+            gap: 14,
+          }}
+        >
+          {props.recordings.map((rec) => {
+            const badge = computeLibraryStatusBadge(rec.share);
+            const colors = badgeColors(badge.kind);
+            const isEditing = editingTitleId === rec.id;
+
+            return (
+              <article
+                key={rec.id}
+                style={{
+                  border: selected?.id === rec.id ? '2px solid #2563eb' : '1px solid #e5e7eb',
+                  borderRadius: 10,
+                  overflow: 'hidden',
+                  background: '#fff',
+                  display: 'flex',
+                  flexDirection: 'column',
+                }}
+              >
+                <div
+                  onClick={() => props.onSelect(rec.id)}
+                  style={{
+                    position: 'relative',
+                    aspectRatio: '16 / 9',
+                    background: '#111827',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {rec.thumbnailPath && api ? (
+                    <img
+                      src={api.toMediaUrl(rec.thumbnailPath)}
+                      alt={rec.title}
+                      style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                    />
+                  ) : (
+                    <div
+                      style={{
+                        width: '100%',
+                        height: '100%',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        color: '#9ca3af',
+                        fontSize: 13,
+                      }}
+                    >
+                      Click to play
+                    </div>
+                  )}
+                  <span
+                    style={{
+                      position: 'absolute',
+                      right: 8,
+                      bottom: 8,
+                      background: 'rgba(0,0,0,0.78)',
+                      color: '#fff',
+                      fontSize: 11,
+                      padding: '2px 6px',
+                      borderRadius: 4,
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    {formatDuration(rec.durationMs)}
+                  </span>
+                </div>
+
+                <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {isEditing ? (
+                    <input
+                      autoFocus
+                      value={draftTitle}
+                      onChange={(e) => setDraftTitle(e.target.value)}
+                      onBlur={() => void commitRename(rec.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void commitRename(rec.id);
+                        if (e.key === 'Escape') setEditingTitleId(null);
+                      }}
+                      style={{ fontSize: 14, padding: '4px 6px', borderRadius: 4, border: '1px solid #2563eb' }}
+                    />
+                  ) : (
+                    <div
+                      title="Double-click to rename"
+                      onDoubleClick={() => {
+                        setEditingTitleId(rec.id);
+                        setDraftTitle(rec.title);
+                      }}
+                      style={{
+                        fontWeight: 600,
+                        fontSize: 14,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        cursor: 'text',
+                      }}
+                    >
+                      {rec.title}
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
+                    <span
+                      style={{
+                        background: colors.bg,
+                        color: colors.fg,
+                        padding: '2px 8px',
+                        borderRadius: 999,
+                        fontWeight: 500,
+                      }}
+                    >
+                      {badge.label}
+                    </span>
+                    <span style={{ color: '#6b7280' }}>{formatBytes(rec.sizeBytes)}</span>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
+                    <button
+                      type="button"
+                      onClick={() => props.onSelect(rec.id)}
+                      style={{ flex: 1, padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
+                    >
+                      Play
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingTitleId(rec.id);
+                        setDraftTitle(rec.title);
+                      }}
+                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
+                    >
+                      Rename
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void props.onReveal(rec.id)}
+                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
+                    >
+                      Folder
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void props.onDelete(rec.id)}
+                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid #fecaca', background: '#fff', color: '#dc2626', cursor: 'pointer' }}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

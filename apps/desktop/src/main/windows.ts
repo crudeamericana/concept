@@ -1,11 +1,17 @@
 import path from 'node:path';
 import { BrowserWindow, screen } from 'electron';
-import type { CameraBubbleState } from '@freeloom/shared';
+import type {
+  CameraBubbleState,
+  CaptureRegion,
+  HudAction,
+  RecorderHudState,
+} from '@freeloom/shared';
 
 export interface WindowRegistry {
   main: BrowserWindow | null;
   bubble: BrowserWindow | null;
   hud: BrowserWindow | null;
+  region: BrowserWindow | null;
 }
 
 const DEFAULT_BUBBLE_STATE: CameraBubbleState = {
@@ -16,9 +22,24 @@ const DEFAULT_BUBBLE_STATE: CameraBubbleState = {
   mirrored: true,
 };
 
+const DEFAULT_HUD_STATE: RecorderHudState = {
+  phase: 'idle',
+  elapsedMs: 0,
+  countdownRemaining: 0,
+  segmentCount: 0,
+  muted: false,
+};
+
 export class DesktopWindowManager {
-  private readonly windows: WindowRegistry = { main: null, bubble: null, hud: null };
+  private readonly windows: WindowRegistry = {
+    main: null,
+    bubble: null,
+    hud: null,
+    region: null,
+  };
   private bubbleState: CameraBubbleState = { ...DEFAULT_BUBBLE_STATE };
+  private hudState: RecorderHudState = { ...DEFAULT_HUD_STATE };
+  private pendingRegionResolve: ((region: CaptureRegion | null) => void) | null = null;
 
   constructor(
     private readonly preloadPath: string,
@@ -41,11 +62,11 @@ export class DesktopWindowManager {
     }
 
     const win = new BrowserWindow({
-      width: 1080,
-      height: 760,
-      minWidth: 840,
-      minHeight: 600,
-      title: 'Free Loom Desktop — Phase 0 Harness',
+      width: 1140,
+      height: 780,
+      minWidth: 880,
+      minHeight: 620,
+      title: 'Free Loom Desktop',
       webPreferences: {
         preload: this.preloadPath,
         contextIsolation: true,
@@ -65,9 +86,8 @@ export class DesktopWindowManager {
   }
 
   /**
-   * Spike B: Creates a frameless, transparent, always-on-top draggable camera bubble
-   * with setContentProtection(true) so OS screen capture never double-records the bubble.
-   * Coordinates stay synced to the renderer compositor as normalized (normX, normY, normSize).
+   * Transparent, always-on-top draggable camera bubble isolated from OS screen capture
+   * via setContentProtection(true). Position is synced as normalized coordinates to the compositor.
    */
   ensureCameraBubbleWindow(): BrowserWindow {
     if (this.windows.bubble && !this.windows.bubble.isDestroyed()) {
@@ -99,7 +119,6 @@ export class DesktopWindowManager {
       },
     });
 
-    // Critical Spike B isolation: exclude live preview bubble from OS screen capture
     win.setContentProtection(true);
     win.setAlwaysOnTop(true, 'floating');
     if (process.platform === 'darwin') {
@@ -131,8 +150,8 @@ export class DesktopWindowManager {
   }
 
   /**
-   * Spike B: Floating Recorder HUD (Pause/Stop/Timer) isolated via setContentProtection(true)
-   * so recording controls never appear in the captured video.
+   * Interactive floating Recorder HUD (Timer, Pause/Resume, Mute, Restart, Stop, Cancel)
+   * isolated via setContentProtection(true).
    */
   setHudVisible(visible: boolean): void {
     if (!visible) {
@@ -144,8 +163,8 @@ export class DesktopWindowManager {
 
     if (!this.windows.hud || this.windows.hud.isDestroyed()) {
       const primary = screen.getPrimaryDisplay().workArea;
-      const width = 260;
-      const height = 56;
+      const width = 420;
+      const height = 60;
       const win = new BrowserWindow({
         width,
         height,
@@ -176,7 +195,88 @@ export class DesktopWindowManager {
       this.windows.hud = win;
     } else {
       this.windows.hud.showInactive();
+      this.windows.hud.webContents.send('hud:state', this.hudState);
     }
+  }
+
+  getHudState(): RecorderHudState {
+    return { ...this.hudState };
+  }
+
+  updateHudState(state: RecorderHudState): void {
+    this.hudState = { ...state };
+    for (const win of [this.windows.hud, this.windows.main]) {
+      if (win && !win.isDestroyed()) {
+        win.webContents.send('hud:state', this.hudState);
+      }
+    }
+  }
+
+  dispatchHudAction(action: HudAction): void {
+    if (this.windows.main && !this.windows.main.isDestroyed()) {
+      this.windows.main.webContents.send('hud:action', action);
+    }
+  }
+
+  /**
+   * Opens a full-display transparent overlay so the user can drag a custom capture region.
+   */
+  openRegionSelector(displayId?: string): Promise<CaptureRegion | null> {
+    if (this.windows.region && !this.windows.region.isDestroyed()) {
+      this.windows.region.close();
+    }
+
+    const displays = screen.getAllDisplays();
+    const target =
+      (displayId ? displays.find((d) => String(d.id) === String(displayId)) : undefined) ??
+      screen.getPrimaryDisplay();
+
+    return new Promise<CaptureRegion | null>((resolve) => {
+      this.pendingRegionResolve = resolve;
+
+      const win = new BrowserWindow({
+        x: target.bounds.x,
+        y: target.bounds.y,
+        width: target.bounds.width,
+        height: target.bounds.height,
+        frame: false,
+        transparent: true,
+        alwaysOnTop: true,
+        resizable: false,
+        movable: false,
+        skipTaskbar: true,
+        webPreferences: {
+          preload: this.preloadPath,
+          contextIsolation: true,
+          sandbox: true,
+          nodeIntegration: false,
+        },
+      });
+
+      win.setContentProtection(true);
+      win.setAlwaysOnTop(true, 'screen-saver');
+
+      win.on('closed', () => {
+        this.windows.region = null;
+        if (this.pendingRegionResolve) {
+          const done = this.pendingRegionResolve;
+          this.pendingRegionResolve = null;
+          done(null);
+        }
+      });
+
+      this.loadView(win, 'region');
+      this.windows.region = win;
+    });
+  }
+
+  submitRegionSelection(region: CaptureRegion | null): void {
+    const done = this.pendingRegionResolve;
+    this.pendingRegionResolve = null;
+    if (this.windows.region && !this.windows.region.isDestroyed()) {
+      this.windows.region.close();
+    }
+    done?.(region);
   }
 
   getBubbleState(): CameraBubbleState {
@@ -211,7 +311,7 @@ export class DesktopWindowManager {
   }
 
   destroyOverlayWindows(): void {
-    for (const key of ['bubble', 'hud'] as const) {
+    for (const key of ['bubble', 'hud', 'region'] as const) {
       const win = this.windows[key];
       if (win && !win.isDestroyed()) {
         win.close();

@@ -1,11 +1,23 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { CameraBubbleState, DesktopApi, StorageTier } from '@freeloom/shared';
+import type {
+  CameraBubbleState,
+  CaptureRegion,
+  DesktopApi,
+  FinalizeRecordingInput,
+  HudAction,
+  RecorderHudState,
+  StorageTier,
+} from '@freeloom/shared';
 
 const desktopApi: DesktopApi = {
   platform: process.platform,
   listCaptureSources: () => ipcRenderer.invoke('capture:listSources'),
   selectCaptureSource: (sourceId: string, includeSystemAudio: boolean) =>
     ipcRenderer.invoke('capture:selectSource', sourceId, includeSystemAudio),
+  openRegionSelector: (displayId?: string) => ipcRenderer.invoke('region:open', displayId),
+  submitRegionSelection: (region: CaptureRegion | null) =>
+    ipcRenderer.invoke('region:submit', region),
+
   setCameraBubbleVisible: (visible: boolean) => ipcRenderer.invoke('bubble:setVisible', visible),
   updateCameraBubble: (patch: Partial<CameraBubbleState>) =>
     ipcRenderer.invoke('bubble:update', patch),
@@ -19,12 +31,52 @@ const desktopApi: DesktopApi = {
       ipcRenderer.removeListener('bubble:changed', wrapped);
     };
   },
+
   setHudVisible: (visible: boolean) => ipcRenderer.invoke('hud:setVisible', visible),
+  updateHudState: (state: RecorderHudState) => ipcRenderer.invoke('hud:updateState', state),
+  getHudState: () => ipcRenderer.invoke('hud:getState'),
+  onHudStateChanged: (listener: (state: RecorderHudState) => void) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, state: RecorderHudState) => {
+      listener(state);
+    };
+    ipcRenderer.on('hud:state', wrapped);
+    return () => {
+      ipcRenderer.removeListener('hud:state', wrapped);
+    };
+  },
+  sendHudAction: (action: HudAction) => ipcRenderer.invoke('hud:action', action),
+  onHudAction: (listener: (action: HudAction) => void) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, action: HudAction) => {
+      listener(action);
+    };
+    ipcRenderer.on('hud:action', wrapped);
+    return () => {
+      ipcRenderer.removeListener('hud:action', wrapped);
+    };
+  },
+
   probeFfmpeg: () => ipcRenderer.invoke('ffmpeg:probe'),
   saveRecordingChunk: (sessionId: string, chunkIndex: number, data: Uint8Array) =>
     ipcRenderer.invoke('recording:saveChunk', sessionId, chunkIndex, data),
+  appendSegmentChunk: (sessionId: string, segmentIndex: number, data: Uint8Array) =>
+    ipcRenderer.invoke('recording:appendSegmentChunk', sessionId, segmentIndex, data),
+  finalizeRecording: (input: FinalizeRecordingInput) =>
+    ipcRenderer.invoke('recording:finalize', input),
+  discardRecordingSession: (sessionId: string) =>
+    ipcRenderer.invoke('recording:discardSession', sessionId),
   finalizeAndExportSpike: (sessionId: string, storageTier: StorageTier) =>
     ipcRenderer.invoke('recording:finalizeAndExportSpike', sessionId, storageTier),
+
+  listRecoverableSessions: () => ipcRenderer.invoke('recovery:list'),
+  recoverSession: (sessionId: string) => ipcRenderer.invoke('recovery:recover', sessionId),
+  discardRecoverableSession: (sessionId: string) =>
+    ipcRenderer.invoke('recovery:discard', sessionId),
+
+  listRecordings: (search?: string) => ipcRenderer.invoke('library:list', search),
+  renameRecording: (id: string, title: string) => ipcRenderer.invoke('library:rename', id, title),
+  deleteRecording: (id: string) => ipcRenderer.invoke('library:delete', id),
+  revealRecordingInFolder: (id: string) => ipcRenderer.invoke('library:reveal', id),
+  toMediaUrl: (filePath: string) => `freeloom-media://local?path=${encodeURIComponent(filePath)}`,
 };
 
 contextBridge.exposeInMainWorld('freeloom', desktopApi);

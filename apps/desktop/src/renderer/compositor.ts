@@ -1,22 +1,27 @@
-import type { CameraBubbleState } from '@freeloom/shared';
+import type { CameraBubbleState, CaptureRegion } from '@freeloom/shared';
 
 export interface CompositorHandle {
   stream: MediaStream;
+  width: number;
+  height: number;
+  fps: number;
   updateBubble: (state: CameraBubbleState) => void;
+  setMicMuted: (muted: boolean) => void;
+  getMicLevel: () => number;
   stop: () => void;
 }
 
 /**
- * Spike B: Unified screen + circular camera bubble compositor.
- * Composites screen video + live webcam bubble onto an offscreen canvas using
- * normalized coordinates synced from the isolated floating bubble window,
- * guaranteeing identical circular bubble rendering across Display, Window, and Region modes.
+ * Unified screen + optional custom region crop + circular camera bubble compositor
+ * with real-time mic gain/mute control and VU level metering.
  */
 export async function createScreenAndBubbleCompositor(params: {
   screenStream: MediaStream;
   cameraStream: MediaStream | null;
   micStream: MediaStream | null;
   initialBubble: CameraBubbleState;
+  region?: CaptureRegion | null;
+  initialMuted?: boolean;
   fps?: number;
 }): Promise<CompositorHandle> {
   const fps = params.fps ?? 30;
@@ -35,8 +40,21 @@ export async function createScreenAndBubbleCompositor(params: {
     await cameraVideo.play();
   }
 
-  const width = Math.max(2, (screenVideo.videoWidth || 1280) & ~1);
-  const height = Math.max(2, (screenVideo.videoHeight || 720) & ~1);
+  const rawW = screenVideo.videoWidth || 1280;
+  const rawH = screenVideo.videoHeight || 720;
+
+  const cropX = params.region ? Math.max(0, Math.floor(rawW * params.region.x)) : 0;
+  const cropY = params.region ? Math.max(0, Math.floor(rawH * params.region.y)) : 0;
+  const cropW = params.region
+    ? Math.max(64, Math.min(rawW - cropX, Math.floor(rawW * params.region.width)))
+    : rawW;
+  const cropH = params.region
+    ? Math.max(64, Math.min(rawH - cropY, Math.floor(rawH * params.region.height)))
+    : rawH;
+
+  // Ensure even dimensions for H.264 yuv420p encoding
+  const width = Math.max(2, cropW & ~1);
+  const height = Math.max(2, cropH & ~1);
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -50,13 +68,22 @@ export async function createScreenAndBubbleCompositor(params: {
   const drawFrame = () => {
     if (!running) return;
 
-    ctx.drawImage(screenVideo, 0, 0, width, height);
+    ctx.drawImage(screenVideo, cropX, cropY, width, height, 0, 0, width, height);
 
     if (cameraVideo && bubble.visible && cameraVideo.readyState >= 2) {
       const diameter = Math.round(height * bubble.normSize);
       const radius = diameter / 2;
-      const cx = Math.min(width - radius - 8, Math.max(radius + 8, Math.round(width * bubble.normX)));
-      const cy = Math.min(height - radius - 8, Math.max(radius + 8, Math.round(height * bubble.normY)));
+
+      // Map display-normalized bubble coords into cropped region if region is active
+      const relX = params.region
+        ? (bubble.normX - params.region.x) / Math.max(0.01, params.region.width)
+        : bubble.normX;
+      const relY = params.region
+        ? (bubble.normY - params.region.y) / Math.max(0.01, params.region.height)
+        : bubble.normY;
+
+      const cx = Math.min(width - radius - 8, Math.max(radius + 8, Math.round(width * relX)));
+      const cy = Math.min(height - radius - 8, Math.max(radius + 8, Math.round(height * relY)));
 
       ctx.save();
       ctx.beginPath();
@@ -88,12 +115,11 @@ export async function createScreenAndBubbleCompositor(params: {
       );
       ctx.restore();
 
-      // Subtle crisp ring around bubble
       ctx.save();
       ctx.beginPath();
       ctx.arc(cx, cy, radius, 0, Math.PI * 2);
       ctx.lineWidth = 3;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
       ctx.stroke();
       ctx.restore();
     }
@@ -104,20 +130,38 @@ export async function createScreenAndBubbleCompositor(params: {
 
   const composedStream = canvas.captureStream(fps);
 
-  // Mix system audio (if present on screenStream) + micStream via Web Audio API
+  // Mix system audio + mic stream with mute gain node & live VU analyser
   let audioCtx: AudioContext | null = null;
-  const audioTracks = [
-    ...params.screenStream.getAudioTracks(),
-    ...(params.micStream?.getAudioTracks() ?? []),
-  ];
+  let micGain: GainNode | null = null;
+  let micAnalyser: AnalyserNode | null = null;
+  let analyserBuf: Float32Array<ArrayBuffer> | null = null;
 
-  if (audioTracks.length > 0) {
+  const sysAudioTracks = params.screenStream.getAudioTracks();
+  const micAudioTracks = params.micStream?.getAudioTracks() ?? [];
+
+  if (sysAudioTracks.length > 0 || micAudioTracks.length > 0) {
     audioCtx = new AudioContext();
     const dest = audioCtx.createMediaStreamDestination();
-    for (const track of audioTracks) {
+
+    for (const track of sysAudioTracks) {
       const src = audioCtx.createMediaStreamSource(new MediaStream([track]));
       src.connect(dest);
     }
+
+    if (micAudioTracks.length > 0) {
+      const micSrc = audioCtx.createMediaStreamSource(new MediaStream(micAudioTracks));
+      micGain = audioCtx.createGain();
+      micGain.gain.value = params.initialMuted ? 0 : 1;
+
+      micAnalyser = audioCtx.createAnalyser();
+      micAnalyser.fftSize = 256;
+      analyserBuf = new Float32Array(micAnalyser.fftSize);
+
+      micSrc.connect(micGain);
+      micGain.connect(micAnalyser);
+      micGain.connect(dest);
+    }
+
     for (const mixedTrack of dest.stream.getAudioTracks()) {
       composedStream.addTrack(mixedTrack);
     }
@@ -125,8 +169,30 @@ export async function createScreenAndBubbleCompositor(params: {
 
   return {
     stream: composedStream,
+    width,
+    height,
+    fps,
     updateBubble(state: CameraBubbleState) {
       bubble = { ...state };
+    },
+    setMicMuted(muted: boolean) {
+      if (micGain) {
+        micGain.gain.value = muted ? 0 : 1;
+      }
+      for (const track of micAudioTracks) {
+        track.enabled = !muted;
+      }
+    },
+    getMicLevel(): number {
+      if (!micAnalyser || !analyserBuf) return 0;
+      micAnalyser.getFloatTimeDomainData(analyserBuf);
+      let sumSq = 0;
+      for (let i = 0; i < analyserBuf.length; i++) {
+        const sample = analyserBuf[i] ?? 0;
+        sumSq += sample * sample;
+      }
+      const rms = Math.sqrt(sumSq / analyserBuf.length);
+      return Math.min(1, rms * 3.5);
     },
     stop() {
       running = false;
