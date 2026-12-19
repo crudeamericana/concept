@@ -2,19 +2,23 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   PLAYBACK_SPEEDS,
   computeEditedDurationMs,
+  detectFillerAndPauseIntervals,
   findNextKeptTimeMs,
   removeSegmentAt,
   splitSegmentAt,
+  subtractExcludedIntervals,
   trimEdlBounds,
   type LocalRecording,
   type PlaybackSpeed,
   type ProjectEdl,
   type SpikeExportResult,
+  type Transcript,
 } from '@freeloom/shared';
 
 interface EditorViewProps {
   recording: LocalRecording;
   onBack: () => void;
+  onOpenAiModels: () => void;
   onSaved: () => Promise<void>;
   onShareAfterSave: (recordingId: string) => Promise<void>;
 }
@@ -28,7 +32,13 @@ function formatMs(ms: number): string {
   return `${mins}:${String(secs).padStart(2, '0')}.${tenths}`;
 }
 
-export function EditorView({ recording, onBack, onSaved, onShareAfterSave }: EditorViewProps) {
+export function EditorView({
+  recording,
+  onBack,
+  onOpenAiModels,
+  onSaved,
+  onShareAfterSave,
+}: EditorViewProps) {
   const api = window.freeloom;
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -47,6 +57,13 @@ export function EditorView({ recording, onBack, onSaved, onShareAfterSave }: Edi
   const [past, setPast] = useState<ProjectEdl[]>([]);
   const [future, setFuture] = useState<ProjectEdl[]>([]);
   const [dirty, setDirty] = useState(false);
+
+  // Phase 4: On-Device AI state
+  const [transcript, setTranscript] = useState<Transcript | null>(null);
+  const [transcribing, setTranscribing] = useState(false);
+  const [titling, setTitling] = useState(false);
+  const [selectedWordIds, setSelectedWordIds] = useState<Set<string>>(new Set());
+  const [lastClickedWordIdx, setLastClickedWordIdx] = useState<number | null>(null);
 
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -69,6 +86,10 @@ export function EditorView({ recording, onBack, onSaved, onShareAfterSave }: Edi
 
     void api.getWaveformPeaks(recording.id, 120).then((peaks) => {
       if (!cancelled) setWaveform(peaks);
+    });
+
+    void api.getTranscript(recording.id).then((tr) => {
+      if (!cancelled) setTranscript(tr);
     });
 
     return () => {
@@ -140,6 +161,11 @@ export function EditorView({ recording, onBack, onSaved, onShareAfterSave }: Edi
   const outerStartMs = edl.keepSegments[0]?.startMs ?? 0;
   const outerEndMs = edl.keepSegments[edl.keepSegments.length - 1]?.endMs ?? durationMs;
   const editedDurationMs = useMemo(() => computeEditedDurationMs(edl), [edl]);
+
+  const detectedCleanup = useMemo(
+    () => (transcript ? detectFillerAndPauseIntervals(transcript.words) : null),
+    [transcript]
+  );
 
   function seekTo(ms: number) {
     const clamped = Math.max(0, Math.min(durationMs, ms));
@@ -218,9 +244,70 @@ export function EditorView({ recording, onBack, onSaved, onShareAfterSave }: Edi
     await onShareAfterSave(recording.id);
   }
 
+  async function handleGenerateTranscript() {
+    if (!api) return;
+    setTranscribing(true);
+    setStatusMessage('Running local whisper.cpp transcription on-device…');
+    try {
+      const generated = await api.transcribeRecording(recording.id);
+      setTranscript(generated);
+      setSelectedWordIds(new Set());
+      await onSaved();
+      setStatusMessage(
+        `Transcribed ${generated.words.length} words locally using ${generated.modelId}.`
+      );
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTranscribing(false);
+    }
+  }
+
+  async function handleAutoTitle() {
+    if (!api) return;
+    setTitling(true);
+    try {
+      const res = await api.suggestAutoTitle(recording.id);
+      await api.renameRecording(recording.id, res.title);
+      await onSaved();
+      setStatusMessage(`Auto-titled "${res.title}" locally (${res.source}).`);
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTitling(false);
+    }
+  }
+
+  function cutWordIntervals(intervals: { startMs: number; endMs: number }[], label: string) {
+    if (intervals.length === 0) return;
+    const padded = intervals.map((r) => ({
+      startMs: Math.max(0, r.startMs - 30),
+      endMs: Math.min(durationMs, r.endMs + 30),
+    }));
+    const nextSegs = subtractExcludedIntervals(edl.keepSegments, padded, 80);
+    if (nextSegs.length === 0) {
+      setStatusMessage('Cannot cut entire video — at least one clip must remain.');
+      return;
+    }
+    commitEdlChange({ ...edl, keepSegments: nextSegs });
+    setSelectedWordIds(new Set());
+    setStatusMessage(`Cut ${label} from timeline (Undo available).`);
+  }
+
   const isBucketKept = (bucketIndex: number, total: number): boolean => {
     const midMs = ((bucketIndex + 0.5) / total) * durationMs;
     return edl.keepSegments.some((s) => midMs >= s.startMs && midMs <= s.endMs);
+  };
+
+  const isWordKept = (startMs: number, endMs: number): boolean => {
+    const mid = (startMs + endMs) / 2;
+    return edl.keepSegments.some((s) => mid >= s.startMs && mid <= s.endMs);
+  };
+
+  const isFillerWord = (startMs: number, endMs: number): boolean => {
+    if (!detectedCleanup) return false;
+    const mid = (startMs + endMs) / 2;
+    return detectedCleanup.fillerIntervals.some((r) => mid >= r.startMs && mid <= r.endMs);
   };
 
   return (
@@ -244,7 +331,8 @@ export function EditorView({ recording, onBack, onSaved, onShareAfterSave }: Edi
             <h2 style={{ margin: 0, fontSize: 18 }}>{recording.title}</h2>
             <div style={{ fontSize: 12, color: '#6b7280' }}>
               Original: {formatMs(durationMs)} → Edited: <strong>{formatMs(editedDurationMs)}</strong>{' '}
-              ({edl.keepSegments.length} segment{edl.keepSegments.length === 1 ? '' : 's'} · {edl.speed}x)
+              ({edl.keepSegments.length} segment{edl.keepSegments.length === 1 ? '' : 's'} · {edl.speed}x
+              {edl.audioCleanup ? ' · Audio Cleanup On' : ''})
             </div>
           </div>
         </div>
@@ -314,7 +402,7 @@ export function EditorView({ recording, onBack, onSaved, onShareAfterSave }: Edi
               setDurationMs(ms);
             }
           }}
-          style={{ width: '100%', maxHeight: 400, borderRadius: 12, background: '#000' }}
+          style={{ width: '100%', maxHeight: 380, borderRadius: 12, background: '#000' }}
         />
       )}
 
@@ -388,7 +476,7 @@ export function EditorView({ recording, onBack, onSaved, onShareAfterSave }: Edi
           onClick={handleTimelineClick}
           style={{
             position: 'relative',
-            height: 76,
+            height: 72,
             background: '#f3f4f6',
             borderRadius: 8,
             border: '1px solid #d1d5db',
@@ -417,7 +505,6 @@ export function EditorView({ recording, onBack, onSaved, onShareAfterSave }: Edi
             );
           })}
 
-          {/* Playhead Hairline */}
           <div
             style={{
               position: 'absolute',
@@ -494,6 +581,204 @@ export function EditorView({ recording, onBack, onSaved, onShareAfterSave }: Edi
             </button>
           ))}
         </div>
+      </section>
+
+      {/* Phase 4: On-Device AI Tools & Edit-by-Transcript */}
+      <section style={{ border: '1px solid #e5e7eb', borderRadius: 12, padding: 14, background: '#fff' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <strong style={{ fontSize: 14 }}>On-Device AI &amp; Edit-by-Transcript</strong>
+            <label style={{ fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <input
+                type="checkbox"
+                checked={edl.audioCleanup}
+                onChange={(e) => commitEdlChange({ ...edl, audioCleanup: e.target.checked })}
+              />
+              Audio Cleanup (RNNoise + Loudness)
+            </label>
+          </div>
+
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              disabled={transcribing}
+              onClick={() => void handleGenerateTranscript()}
+              style={{
+                padding: '5px 12px',
+                borderRadius: 6,
+                border: 'none',
+                background: '#111827',
+                color: '#fff',
+                fontSize: 12,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              {transcribing ? 'Transcribing…' : transcript ? 'Re-Transcribe Locally' : 'Generate Local Transcript'}
+            </button>
+
+            {transcript && (
+              <button
+                type="button"
+                disabled={titling}
+                onClick={() => void handleAutoTitle()}
+                style={{
+                  padding: '5px 10px',
+                  borderRadius: 6,
+                  border: '1px solid #d1d5db',
+                  background: '#fff',
+                  fontSize: 12,
+                  cursor: 'pointer',
+                }}
+              >
+                {titling ? 'Titling…' : 'Auto Title'}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onOpenAiModels}
+              style={{
+                padding: '5px 10px',
+                borderRadius: 6,
+                border: '1px solid #d1d5db',
+                background: '#fff',
+                fontSize: 12,
+                cursor: 'pointer',
+              }}
+            >
+              Manage AI Models
+            </button>
+          </div>
+        </div>
+
+        {!transcript ? (
+          <p style={{ margin: 0, fontSize: 13, color: '#6b7280' }}>
+            Generate a local transcript (using open-weight <code>whisper.cpp</code>) to unlock
+            edit-by-transcript, one-click filler/pause removal, auto-titling, and synced viewer
+            captions.
+          </p>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', fontSize: 12 }}>
+              <button
+                type="button"
+                disabled={!detectedCleanup || detectedCleanup.fillerIntervals.length === 0}
+                onClick={() =>
+                  detectedCleanup &&
+                  cutWordIntervals(
+                    detectedCleanup.fillerIntervals,
+                    `${detectedCleanup.fillerIntervals.length} filler word(s)`
+                  )
+                }
+                style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid #fcd34d', background: '#fffbeb', color: '#92400e', cursor: 'pointer' }}
+              >
+                Remove Fillers ({detectedCleanup?.fillerIntervals.length ?? 0})
+              </button>
+
+              <button
+                type="button"
+                disabled={!detectedCleanup || detectedCleanup.pauseIntervals.length === 0}
+                onClick={() =>
+                  detectedCleanup &&
+                  cutWordIntervals(
+                    detectedCleanup.pauseIntervals,
+                    `${detectedCleanup.pauseIntervals.length} long pause(s)`
+                  )
+                }
+                style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid #bae6fd', background: '#f0f9ff', color: '#0369a1', cursor: 'pointer' }}
+              >
+                Remove Long Pauses ({detectedCleanup?.pauseIntervals.length ?? 0})
+              </button>
+
+              {selectedWordIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const selected = transcript.words.filter((w) => selectedWordIds.has(w.id));
+                    cutWordIntervals(
+                      selected.map((w) => ({ startMs: w.startMs, endMs: w.endMs })),
+                      `${selected.length} selected word(s)`
+                    );
+                  }}
+                  style={{ padding: '4px 10px', borderRadius: 6, border: 'none', background: '#dc2626', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
+                >
+                  Cut {selectedWordIds.size} Selected Word{selectedWordIds.size === 1 ? '' : 's'}
+                </button>
+              )}
+
+              <span style={{ color: '#6b7280' }}>
+                Click to select/seek · Shift+Click to select a phrase to cut
+              </span>
+            </div>
+
+            <div
+              style={{
+                maxHeight: 160,
+                overflowY: 'auto',
+                lineHeight: 1.9,
+                padding: 10,
+                borderRadius: 8,
+                background: '#f9fafb',
+                border: '1px solid #e5e7eb',
+                fontSize: 13,
+              }}
+            >
+              {transcript.words.map((w, idx) => {
+                const kept = isWordKept(w.startMs, w.endMs);
+                const filler = isFillerWord(w.startMs, w.endMs);
+                const isSelected = selectedWordIds.has(w.id);
+                const isPlaying = currentMs >= w.startMs && currentMs <= w.endMs;
+
+                return (
+                  <button
+                    key={w.id}
+                    type="button"
+                    onClick={(e) => {
+                      seekTo(w.startMs);
+                      setSelectedWordIds((prev) => {
+                        const next = new Set(prev);
+                        if (e.shiftKey && lastClickedWordIdx !== null) {
+                          const lo = Math.min(lastClickedWordIdx, idx);
+                          const hi = Math.max(lastClickedWordIdx, idx);
+                          for (let i = lo; i <= hi; i++) {
+                            const item = transcript.words[i];
+                            if (item) next.add(item.id);
+                          }
+                        } else if (next.has(w.id)) {
+                          next.delete(w.id);
+                        } else {
+                          next.add(w.id);
+                        }
+                        return next;
+                      });
+                      setLastClickedWordIdx(idx);
+                    }}
+                    style={{
+                      border: isSelected ? '1px solid #2563eb' : '1px solid transparent',
+                      background: isSelected
+                        ? '#dbeafe'
+                        : isPlaying
+                          ? '#e0e7ff'
+                          : filler && kept
+                            ? '#fef3c7'
+                            : 'transparent',
+                      color: kept ? '#111827' : '#9ca3af',
+                      textDecoration: kept ? 'none' : 'line-through',
+                      borderRadius: 4,
+                      padding: '1px 4px',
+                      marginRight: 2,
+                      cursor: 'pointer',
+                      fontSize: 13,
+                    }}
+                  >
+                    {w.text}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Speed & Export Actions */}

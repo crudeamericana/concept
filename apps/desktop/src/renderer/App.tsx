@@ -6,11 +6,12 @@ import type {
   RecoverableSession,
   ShareProgressEvent,
 } from '@freeloom/shared';
+import { AiModelsView } from './AiModelsView.js';
 import { EditorView } from './EditorView.js';
 import { LibraryView } from './LibraryView.js';
 import { RecorderView } from './RecorderView.js';
 
-type ActiveTab = 'record' | 'library' | 'editor';
+type ActiveTab = 'record' | 'library' | 'editor' | 'ai';
 
 export function App() {
   const api = window.freeloom;
@@ -125,6 +126,21 @@ export function App() {
                 Editor
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setTab('ai')}
+              style={{
+                padding: '6px 14px',
+                borderRadius: 8,
+                border: '1px solid #d1d5db',
+                background: tab === 'ai' ? '#166534' : '#fff',
+                color: tab === 'ai' ? '#fff' : '#111827',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              AI Models
+            </button>
           </nav>
         </div>
 
@@ -208,10 +224,13 @@ export function App() {
             setTab('library');
           }}
         />
+      ) : tab === 'ai' ? (
+        <AiModelsView />
       ) : tab === 'editor' && editingRecording ? (
         <EditorView
           recording={editingRecording}
           onBack={() => setTab('library')}
+          onOpenAiModels={() => setTab('ai')}
           onSaved={async () => {
             await refreshLibrary(search);
           }}
