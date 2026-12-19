@@ -125,6 +125,35 @@ export const CreateReactionRequestSchema = z.object({
 
 export type CreateReactionRequest = z.infer<typeof CreateReactionRequestSchema>;
 
+export const CreateReportRequestSchema = z.object({
+  reason: z.enum(['spam', 'copyright', 'harassment', 'illegal', 'other']),
+  details: z.string().trim().max(1000).optional(),
+});
+
+export type CreateReportRequest = z.infer<typeof CreateReportRequestSchema>;
+
+export interface UploadTarget {
+  url: string;
+  method: 'PUT';
+  headers: Record<string, string>;
+}
+
+export interface InitVideoResponse {
+  id: string;
+  shareUrl: string;
+  status: 'uploading';
+  expiresAt: number | null;
+  objectKey: string;
+  mediaUrl: string;
+  thumbnailUrl: string;
+  transcriptUrl: string | null;
+  uploadTargets: {
+    video: UploadTarget;
+    thumbnail: UploadTarget;
+    transcript: UploadTarget | null;
+  };
+}
+
 export interface PublicComment {
   id: string;
   videoId: string;

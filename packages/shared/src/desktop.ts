@@ -111,6 +111,31 @@ export interface SpikeExportResult {
   elapsedMs: number;
 }
 
+export interface ShareProgressEvent {
+  recordingId: string;
+  stage:
+    | 'exporting'
+    | 'initializing'
+    | 'uploading_thumbnail'
+    | 'uploading_video'
+    | 'completing'
+    | 'done'
+    | 'error';
+  percent: number;
+  shareUrl?: string;
+  message?: string;
+}
+
+export interface ShareRecordingResult {
+  recording: LocalRecording;
+  shareUrl: string;
+  qrSvg: string;
+}
+
+export interface DesktopSettings {
+  apiBaseUrl: string;
+}
+
 export interface DesktopApi {
   platform: string;
   // Capture & region selection
@@ -147,10 +172,18 @@ export interface DesktopApi {
   recoverSession: (sessionId: string) => Promise<LocalRecording>;
   discardRecoverableSession: (sessionId: string) => Promise<void>;
 
-  // Local Library
+  // Local Library & Instant Sharing
   listRecordings: (search?: string) => Promise<LocalRecording[]>;
   renameRecording: (id: string, title: string) => Promise<LocalRecording | null>;
   deleteRecording: (id: string) => Promise<boolean>;
   revealRecordingInFolder: (id: string) => Promise<void>;
+  shareRecording: (recordingId: string, storageTier: StorageTier) => Promise<ShareRecordingResult>;
+  unpublishRecording: (recordingId: string) => Promise<LocalRecording | null>;
+  generateQrSvg: (url: string) => Promise<string>;
+  onShareProgress: (listener: (event: ShareProgressEvent) => void) => () => void;
+  copyToClipboard: (text: string) => Promise<void>;
+  openExternalUrl: (url: string) => Promise<void>;
+  getSettings: () => Promise<DesktopSettings>;
+  updateSettings: (patch: Partial<DesktopSettings>) => Promise<DesktopSettings>;
   toMediaUrl: (filePath: string) => string;
 }
