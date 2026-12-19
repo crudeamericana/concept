@@ -1,0 +1,47 @@
+export interface WorkerEnv {
+  DB: D1Database;
+  FREE_BUCKET: R2Bucket;
+  PAID_BUCKET: R2Bucket;
+  FREE_EXPIRY_DAYS?: string;
+  PUBLIC_WEB_BASE_URL?: string;
+  FREE_MEDIA_BASE_URL?: string;
+  PAID_MEDIA_BASE_URL?: string;
+}
+
+export interface VideoRow {
+  id: string;
+  owner_user_id: string | null;
+  owner_device_hash: string;
+  title: string;
+  duration_ms: number;
+  width: number;
+  height: number;
+  size_bytes: number;
+  storage_tier: 'free' | 'paid' | 'byo';
+  media_url: string;
+  thumbnail_url: string | null;
+  r2_object_key: string | null;
+  transcript_url: string | null;
+  status: 'uploading' | 'active' | 'expired' | 'deleted';
+  expires_at: number | null;
+  created_at: number;
+}
+
+export interface CommentRow {
+  id: string;
+  video_id: string;
+  parent_id: string | null;
+  author_name: string;
+  timestamp_ms: number | null;
+  body: string;
+  created_at: number;
+}
+
+export interface ReactionRow {
+  id: string;
+  video_id: string;
+  emoji: string;
+  timestamp_ms: number;
+  viewer_fingerprint: string;
+  created_at: number;
+}

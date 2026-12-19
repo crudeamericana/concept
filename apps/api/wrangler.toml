@@ -1,0 +1,27 @@
+name = "freeloom-api"
+main = "src/index.ts"
+compatibility_date = "2025-03-01"
+
+[vars]
+FREE_EXPIRY_DAYS = "45"
+PUBLIC_WEB_BASE_URL = "https://v.freeloom.example"
+FREE_MEDIA_BASE_URL = "https://free-media.freeloom.example"
+PAID_MEDIA_BASE_URL = "https://paid-media.freeloom.example"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "freeloom-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "FREE_BUCKET"
+bucket_name = "freeloom-free"
+
+[[r2_buckets]]
+binding = "PAID_BUCKET"
+bucket_name = "freeloom-paid"
+
+[triggers]
+# Daily cleanup of expired free-tier metadata & stale >24h uploading records
+crons = ["0 3 * * *"]
