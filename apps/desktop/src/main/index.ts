@@ -1,18 +1,22 @@
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { app, ipcMain, net, protocol, shell } from 'electron';
+import { app, clipboard, ipcMain, net, protocol, safeStorage, shell } from 'electron';
 import type {
   CameraBubbleState,
   CaptureRegion,
+  DesktopSettings,
   FinalizeRecordingInput,
   HudAction,
   RecorderHudState,
+  ShareProgressEvent,
   StorageTier,
 } from '@freeloom/shared';
 import { listCaptureSources, registerDisplayMediaHandler, setActiveCaptureSelection } from './capture.js';
+import { DeviceAuthStore } from './deviceAuth.js';
 import { exportFaststartMp4, probeFfmpeg } from './ffmpeg.js';
 import { LibraryDatabase } from './libraryDb.js';
 import { RecordingManager } from './recordingManager.js';
+import { ShareManager, generateQrSvg } from './shareManager.js';
 import { DesktopWindowManager, resolvePreloadPath } from './windows.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -47,7 +51,9 @@ async function bootstrap(): Promise<void> {
   const resourcesRoot = app.isPackaged ? process.resourcesPath : path.join(__dirname, '../../resources');
 
   const libraryDb = new LibraryDatabase(path.join(userDataDir, 'library.sqlite'));
+  const deviceAuth = new DeviceAuthStore(userDataDir, safeStorage);
   const recordingManager = new RecordingManager(recordingsRoot, libraryDb, resourcesRoot);
+  const shareManager = new ShareManager(libraryDb, deviceAuth, resourcesRoot);
 
   // Serve local recordings & thumbnails strictly scoped inside recordingsRoot
   protocol.handle('freeloom-media', (request) => {
@@ -70,7 +76,7 @@ async function bootstrap(): Promise<void> {
   const preloadPath = resolvePreloadPath(__dirname);
 
   const windowManager = new DesktopWindowManager(preloadPath, devServerUrl, rendererDistHtml);
-  windowManager.createMainWindow();
+  const mainWin = windowManager.createMainWindow();
 
   // Capture & region selector
   ipcMain.handle('capture:listSources', () => listCaptureSources());
@@ -143,7 +149,7 @@ async function bootstrap(): Promise<void> {
     recordingManager.discardSession(sessionId)
   );
 
-  // Local Library
+  // Local Library & Instant Sharing
   ipcMain.handle('library:list', (_evt, search?: string) => libraryDb.listRecordings(search));
   ipcMain.handle('library:rename', (_evt, id: string, title: string) =>
     libraryDb.renameRecording(id, title)
@@ -155,6 +161,45 @@ async function bootstrap(): Promise<void> {
       shell.showItemInFolder(rec.mediaPath);
     }
   });
+
+  ipcMain.handle(
+    'share:recording',
+    async (_evt, recordingId: string, storageTier: StorageTier) => {
+      const result = await shareManager.shareRecording(
+        recordingId,
+        storageTier,
+        (progress: ShareProgressEvent) => {
+          if (!mainWin.isDestroyed()) {
+            mainWin.webContents.send('share:progress', progress);
+          }
+          if (progress.stage === 'uploading_thumbnail' && progress.shareUrl) {
+            // Instant clipboard copy as soon as the hash link is minted
+            clipboard.writeText(progress.shareUrl);
+          }
+        }
+      );
+      clipboard.writeText(result.shareUrl);
+      return result;
+    }
+  );
+  ipcMain.handle('share:unpublish', (_evt, recordingId: string) =>
+    shareManager.unpublishRecording(recordingId)
+  );
+  ipcMain.handle('share:qr', (_evt, url: string) => generateQrSvg(url));
+
+  ipcMain.handle('system:copy', (_evt, text: string) => {
+    clipboard.writeText(text);
+  });
+  ipcMain.handle('system:openExternal', async (_evt, url: string) => {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      await shell.openExternal(parsed.toString());
+    }
+  });
+  ipcMain.handle('settings:get', () => deviceAuth.getSettings());
+  ipcMain.handle('settings:update', (_evt, patch: Partial<DesktopSettings>) =>
+    deviceAuth.updateSettings(patch)
+  );
 
   app.on('activate', () => {
     windowManager.createMainWindow();

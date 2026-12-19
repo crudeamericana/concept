@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import type {
+  DesktopSettings,
   FfmpegCapabilities,
   LocalRecording,
   RecoverableSession,
+  ShareProgressEvent,
 } from '@freeloom/shared';
 import { LibraryView } from './LibraryView.js';
 import { RecorderView } from './RecorderView.js';
@@ -17,6 +19,10 @@ export function App() {
   const [recoverable, setRecoverable] = useState<RecoverableSession[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [shareProgress, setShareProgress] = useState<Record<string, ShareProgressEvent>>({});
+  const [showSettings, setShowSettings] = useState(false);
+  const [settings, setSettings] = useState<DesktopSettings>({ apiBaseUrl: 'http://localhost:8787' });
+  const [draftApiUrl, setDraftApiUrl] = useState('http://localhost:8787');
 
   const refreshLibrary = useCallback(
     async (query?: string) => {
@@ -34,7 +40,19 @@ export function App() {
   useEffect(() => {
     if (!api) return;
     void api.probeFfmpeg().then(setFfmpegCaps);
+    void api.getSettings().then((s) => {
+      setSettings(s);
+      setDraftApiUrl(s.apiBaseUrl);
+    });
     void refreshLibrary(search);
+
+    const unsub = api.onShareProgress((evt) => {
+      setShareProgress((prev) => ({ ...prev, [evt.recordingId]: evt }));
+      if (evt.stage === 'uploading_thumbnail' || evt.stage === 'done') {
+        void refreshLibrary(search);
+      }
+    });
+    return () => unsub();
   }, [api, refreshLibrary, search]);
 
   return (
@@ -89,14 +107,77 @@ export function App() {
           </nav>
         </div>
 
-        <div style={{ fontSize: 12, color: '#6b7280' }}>
-          {ffmpegCaps
-            ? ffmpegCaps.available
-              ? `FFmpeg ready (${ffmpegCaps.preferredH264Encoder ?? 'none'})`
-              : 'FFmpeg not found'
-            : 'Checking FFmpeg…'}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 12, color: '#6b7280' }}>
+          <span>
+            {ffmpegCaps
+              ? ffmpegCaps.available
+                ? `FFmpeg ready (${ffmpegCaps.preferredH264Encoder ?? 'none'})`
+                : 'FFmpeg not found'
+              : 'Checking FFmpeg…'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowSettings((prev) => !prev)}
+            style={{
+              padding: '4px 10px',
+              borderRadius: 6,
+              border: '1px solid #d1d5db',
+              background: '#fff',
+              color: '#111827',
+              cursor: 'pointer',
+              fontSize: 12,
+            }}
+          >
+            Settings
+          </button>
         </div>
       </header>
+
+      {showSettings && (
+        <section
+          style={{
+            border: '1px solid #e5e7eb',
+            borderRadius: 10,
+            padding: 14,
+            marginBottom: 18,
+            background: '#f9fafb',
+            display: 'flex',
+            gap: 10,
+            alignItems: 'center',
+            fontSize: 13,
+          }}
+        >
+          <label htmlFor="api-base-url" style={{ fontWeight: 600 }}>
+            Share API URL:
+          </label>
+          <input
+            id="api-base-url"
+            value={draftApiUrl}
+            onChange={(e) => setDraftApiUrl(e.target.value)}
+            style={{ flex: 1, padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db' }}
+          />
+          <button
+            type="button"
+            onClick={async () => {
+              if (!api) return;
+              const updated = await api.updateSettings({ apiBaseUrl: draftApiUrl });
+              setSettings(updated);
+              setDraftApiUrl(updated.apiBaseUrl);
+              setShowSettings(false);
+            }}
+            style={{
+              padding: '6px 12px',
+              borderRadius: 6,
+              border: 'none',
+              background: '#111827',
+              color: '#fff',
+              cursor: 'pointer',
+            }}
+          >
+            Save ({settings.apiBaseUrl !== draftApiUrl ? '*' : 'OK'})
+          </button>
+        </section>
+      )}
 
       {tab === 'record' ? (
         <RecorderView
@@ -112,6 +193,7 @@ export function App() {
           recoverable={recoverable}
           selectedId={selectedId}
           search={search}
+          shareProgress={shareProgress}
           onSearchChange={setSearch}
           onSelect={setSelectedId}
           onRename={async (id, title) => {
@@ -127,6 +209,21 @@ export function App() {
           }}
           onReveal={async (id) => {
             await api?.revealRecordingInFolder(id);
+          }}
+          onShareFree={async (id) => {
+            if (!api) return null;
+            const res = await api.shareRecording(id, 'free');
+            await refreshLibrary(search);
+            return {
+              title: res.recording.title,
+              shareUrl: res.shareUrl,
+              qrSvg: res.qrSvg,
+            };
+          }}
+          onUnpublish={async (id) => {
+            if (!api) return;
+            await api.unpublishRecording(id);
+            await refreshLibrary(search);
           }}
           onRecover={async (sessionId) => {
             if (!api) return;

@@ -5,6 +5,7 @@ import {
   type LocalRecording,
   type PlaybackSpeed,
   type RecoverableSession,
+  type ShareProgressEvent,
 } from '@freeloom/shared';
 
 interface LibraryViewProps {
@@ -12,11 +13,14 @@ interface LibraryViewProps {
   recoverable: RecoverableSession[];
   selectedId: string | null;
   search: string;
+  shareProgress: Record<string, ShareProgressEvent>;
   onSearchChange: (value: string) => void;
   onSelect: (id: string | null) => void;
   onRename: (id: string, title: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onReveal: (id: string) => Promise<void>;
+  onShareFree: (id: string) => Promise<{ shareUrl: string; qrSvg: string; title: string } | null>;
+  onUnpublish: (id: string) => Promise<void>;
   onRecover: (sessionId: string) => Promise<void>;
   onDiscardRecoverable: (sessionId: string) => Promise<void>;
   onNewRecording: () => void;
@@ -63,6 +67,11 @@ export function LibraryView(props: LibraryViewProps) {
   const [draftTitle, setDraftTitle] = useState('');
   const [speed, setSpeed] = useState<PlaybackSpeed>(1);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [qrModal, setQrModal] = useState<{ title: string; shareUrl: string; qrSvg: string } | null>(
+    null
+  );
+  const [copiedNotice, setCopiedNotice] = useState(false);
+  const [shareError, setShareError] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
@@ -79,8 +88,161 @@ export function LibraryView(props: LibraryViewProps) {
     }
   }
 
+  async function handleShareClick(rec: LocalRecording) {
+    setShareError(null);
+    setBusyId(rec.id);
+    try {
+      const res = await props.onShareFree(rec.id);
+      if (res) {
+        setQrModal(res);
+        setCopiedNotice(true);
+        window.setTimeout(() => setCopiedNotice(false), 2500);
+      }
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function openExistingShareModal(rec: LocalRecording) {
+    if (!api || !rec.share) return;
+    const qrSvg = await api.generateQrSvg(rec.share.shareUrl);
+    await api.copyToClipboard(rec.share.shareUrl);
+    setQrModal({ title: rec.title, shareUrl: rec.share.shareUrl, qrSvg });
+    setCopiedNotice(true);
+    window.setTimeout(() => setCopiedNotice(false), 2000);
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {shareError && (
+        <div
+          style={{
+            background: '#fef2f2',
+            border: '1px solid #fecaca',
+            color: '#991b1b',
+            padding: '10px 14px',
+            borderRadius: 8,
+            fontSize: 13,
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+          }}
+        >
+          <span>Share error: {shareError}</span>
+          <button type="button" onClick={() => setShareError(null)} style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: '#991b1b' }}>
+            ✕
+          </button>
+        </div>
+      )}
+
+      {qrModal && (
+        <div
+          onClick={() => setQrModal(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 50,
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              background: '#fff',
+              borderRadius: 14,
+              padding: 24,
+              width: 380,
+              maxWidth: '90vw',
+              boxShadow: '0 20px 50px rgba(0,0,0,0.25)',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: 14,
+            }}
+          >
+            <h3 style={{ margin: 0, fontSize: 17, textAlign: 'center' }}>{qrModal.title}</h3>
+            <div
+              style={{
+                border: '1px solid #e5e7eb',
+                borderRadius: 12,
+                padding: 10,
+                background: '#fff',
+              }}
+              dangerouslySetInnerHTML={{ __html: qrModal.qrSvg }}
+            />
+            <div style={{ width: '100%', display: 'flex', gap: 6 }}>
+              <input
+                readOnly
+                value={qrModal.shareUrl}
+                style={{
+                  flex: 1,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  border: '1px solid #d1d5db',
+                  fontSize: 13,
+                }}
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  await api?.copyToClipboard(qrModal.shareUrl);
+                  setCopiedNotice(true);
+                  window.setTimeout(() => setCopiedNotice(false), 2000);
+                }}
+                style={{
+                  padding: '8px 12px',
+                  borderRadius: 8,
+                  border: 'none',
+                  background: '#111827',
+                  color: '#fff',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  fontSize: 13,
+                }}
+              >
+                {copiedNotice ? 'Copied!' : 'Copy'}
+              </button>
+            </div>
+            <div style={{ display: 'flex', gap: 8, width: '100%' }}>
+              <button
+                type="button"
+                onClick={() => void api?.openExternalUrl(qrModal.shareUrl)}
+                style={{
+                  flex: 1,
+                  padding: '8px 12px',
+                  borderRadius: 8,
+                  border: '1px solid #d1d5db',
+                  background: '#fff',
+                  cursor: 'pointer',
+                  fontSize: 13,
+                }}
+              >
+                Open in Browser
+              </button>
+              <button
+                type="button"
+                onClick={() => setQrModal(null)}
+                style={{
+                  padding: '8px 14px',
+                  borderRadius: 8,
+                  border: 'none',
+                  background: '#f3f4f6',
+                  cursor: 'pointer',
+                  fontSize: 13,
+                }}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {props.recoverable.length > 0 && (
         <section
           style={{
@@ -179,19 +341,46 @@ export function LibraryView(props: LibraryViewProps) {
               </div>
             </div>
             <div style={{ display: 'flex', gap: 8 }}>
+              {selected.share && selected.share.status === 'active' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void openExistingShareModal(selected)}
+                    style={{ padding: '6px 12px', borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
+                  >
+                    Copy Link / QR
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void props.onUnpublish(selected.id)}
+                    style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #fecaca', background: '#fff', color: '#b91c1c', cursor: 'pointer' }}
+                  >
+                    Unpublish
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busyId === selected.id}
+                  onClick={() => void handleShareClick(selected)}
+                  style={{ padding: '6px 12px', borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
+                >
+                  {busyId === selected.id ? 'Sharing…' : 'Share Instant Link'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void props.onReveal(selected.id)}
                 style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
               >
-                Reveal in Folder
+                Reveal
               </button>
               <button
                 type="button"
                 onClick={() => props.onSelect(null)}
                 style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
               >
-                Close Player
+                Close
               </button>
             </div>
           </div>
@@ -210,7 +399,9 @@ export function LibraryView(props: LibraryViewProps) {
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 }}>
             <div style={{ fontSize: 13, color: '#4b5563' }}>
-              Instant Share &amp; Local Editor arrive in Phases 2–3.
+              {selected.share?.status === 'active'
+                ? `Shared link: ${selected.share.shareUrl}`
+                : 'Stored locally. Share anytime for an instant 45-day free link + QR.'}
             </div>
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
               <span style={{ fontSize: 12, color: '#6b7280' }}>Speed:</span>
@@ -303,7 +494,7 @@ export function LibraryView(props: LibraryViewProps) {
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fill, minmax(275px, 1fr))',
             gap: 14,
           }}
         >
@@ -311,6 +502,8 @@ export function LibraryView(props: LibraryViewProps) {
             const badge = computeLibraryStatusBadge(rec.share);
             const colors = badgeColors(badge.kind);
             const isEditing = editingTitleId === rec.id;
+            const prog = props.shareProgress[rec.id];
+            const isSharing = prog && prog.stage !== 'done' && prog.stage !== 'error';
 
             return (
               <article
@@ -419,14 +612,35 @@ export function LibraryView(props: LibraryViewProps) {
                     <span style={{ color: '#6b7280' }}>{formatBytes(rec.sizeBytes)}</span>
                   </div>
 
+                  {isSharing && (
+                    <div style={{ fontSize: 12, color: '#0369a1' }}>
+                      <div>{prog.message ?? 'Sharing…'}</div>
+                      <div style={{ height: 5, background: '#e0f2fe', borderRadius: 999, marginTop: 4, overflow: 'hidden' }}>
+                        <div style={{ width: `${prog.percent}%`, height: '100%', background: '#0284c7' }} />
+                      </div>
+                    </div>
+                  )}
+
                   <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
-                    <button
-                      type="button"
-                      onClick={() => props.onSelect(rec.id)}
-                      style={{ flex: 1, padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
-                    >
-                      Play
-                    </button>
+                    {rec.share && badge.kind !== 'expired' && badge.kind !== 'local_only' ? (
+                      <button
+                        type="button"
+                        onClick={() => void openExistingShareModal(rec)}
+                        style={{ flex: 1, padding: '5px 8px', fontSize: 12, borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
+                      >
+                        Link / QR
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busyId === rec.id}
+                        onClick={() => void handleShareClick(rec)}
+                        style={{ flex: 1, padding: '5px 8px', fontSize: 12, borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
+                      >
+                        {badge.kind === 'expired' ? 'Restore Link' : 'Share'}
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => {

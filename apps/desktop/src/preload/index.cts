@@ -3,9 +3,11 @@ import type {
   CameraBubbleState,
   CaptureRegion,
   DesktopApi,
+  DesktopSettings,
   FinalizeRecordingInput,
   HudAction,
   RecorderHudState,
+  ShareProgressEvent,
   StorageTier,
 } from '@freeloom/shared';
 
@@ -76,6 +78,25 @@ const desktopApi: DesktopApi = {
   renameRecording: (id: string, title: string) => ipcRenderer.invoke('library:rename', id, title),
   deleteRecording: (id: string) => ipcRenderer.invoke('library:delete', id),
   revealRecordingInFolder: (id: string) => ipcRenderer.invoke('library:reveal', id),
+
+  shareRecording: (recordingId: string, storageTier: StorageTier) =>
+    ipcRenderer.invoke('share:recording', recordingId, storageTier),
+  unpublishRecording: (recordingId: string) => ipcRenderer.invoke('share:unpublish', recordingId),
+  generateQrSvg: (url: string) => ipcRenderer.invoke('share:qr', url),
+  onShareProgress: (listener: (event: ShareProgressEvent) => void) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, event: ShareProgressEvent) => {
+      listener(event);
+    };
+    ipcRenderer.on('share:progress', wrapped);
+    return () => {
+      ipcRenderer.removeListener('share:progress', wrapped);
+    };
+  },
+  copyToClipboard: (text: string) => ipcRenderer.invoke('system:copy', text),
+  openExternalUrl: (url: string) => ipcRenderer.invoke('system:openExternal', url),
+  getSettings: () => ipcRenderer.invoke('settings:get'),
+  updateSettings: (patch: Partial<DesktopSettings>) => ipcRenderer.invoke('settings:update', patch),
+
   toMediaUrl: (filePath: string) => `freeloom-media://local?path=${encodeURIComponent(filePath)}`,
 };
 
