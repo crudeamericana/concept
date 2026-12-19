@@ -6,6 +6,7 @@ import {
   type PlaybackSpeed,
   type RecoverableSession,
   type ShareProgressEvent,
+  type StorageTier,
 } from '@freeloom/shared';
 
 interface LibraryViewProps {
@@ -14,16 +15,22 @@ interface LibraryViewProps {
   selectedId: string | null;
   search: string;
   shareProgress: Record<string, ShareProgressEvent>;
+  byoConfigured: boolean;
+  paidActive: boolean;
   onSearchChange: (value: string) => void;
   onSelect: (id: string | null) => void;
   onEdit: (id: string) => void;
   onRename: (id: string, title: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onReveal: (id: string) => Promise<void>;
-  onShareFree: (id: string) => Promise<{ shareUrl: string; qrSvg: string; title: string } | null>;
+  onShare: (
+    id: string,
+    tier: StorageTier
+  ) => Promise<{ shareUrl: string; qrSvg: string; title: string } | null>;
   onUnpublish: (id: string) => Promise<void>;
   onRecover: (sessionId: string) => Promise<void>;
   onDiscardRecoverable: (sessionId: string) => Promise<void>;
+  onOpenStoragePlan: () => void;
   onNewRecording: () => void;
 }
 
@@ -67,6 +74,7 @@ export function LibraryView(props: LibraryViewProps) {
   const [editingTitleId, setEditingTitleId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
   const [speed, setSpeed] = useState<PlaybackSpeed>(1);
+  const [defaultTier, setDefaultTier] = useState<StorageTier>('free');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [qrModal, setQrModal] = useState<{ title: string; shareUrl: string; qrSvg: string } | null>(
     null
@@ -89,11 +97,11 @@ export function LibraryView(props: LibraryViewProps) {
     }
   }
 
-  async function handleShareClick(rec: LocalRecording) {
+  async function handleShareClick(rec: LocalRecording, tier: StorageTier = defaultTier) {
     setShareError(null);
     setBusyId(rec.id);
     try {
-      const res = await props.onShareFree(rec.id);
+      const res = await props.onShare(rec.id, tier);
       if (res) {
         setQrModal(res);
         setCopiedNotice(true);
@@ -351,6 +359,28 @@ export function LibraryView(props: LibraryViewProps) {
                   >
                     Copy Link / QR
                   </button>
+                  {selected.share.storageTier !== 'byo' && props.byoConfigured && (
+                    <button
+                      type="button"
+                      disabled={busyId === selected.id}
+                      onClick={() => void handleShareClick(selected, 'byo')}
+                      title="Upload to your BYO bucket while preserving this exact short URL"
+                      style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #bbf7d0', background: '#f0fdf4', color: '#166534', fontWeight: 600, cursor: 'pointer' }}
+                    >
+                      Move to BYO
+                    </button>
+                  )}
+                  {selected.share.storageTier === 'free' && props.paidActive && (
+                    <button
+                      type="button"
+                      disabled={busyId === selected.id}
+                      onClick={() => void handleShareClick(selected, 'paid')}
+                      title="Upgrade to permanent 2K hosting while preserving this exact short URL"
+                      style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #ddd6fe', background: '#faf5ff', color: '#5b21b6', fontWeight: 600, cursor: 'pointer' }}
+                    >
+                      Move to Paid 2K
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void props.onUnpublish(selected.id)}
@@ -363,10 +393,10 @@ export function LibraryView(props: LibraryViewProps) {
                 <button
                   type="button"
                   disabled={busyId === selected.id}
-                  onClick={() => void handleShareClick(selected)}
+                  onClick={() => void handleShareClick(selected, defaultTier)}
                   style={{ padding: '6px 12px', borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
                 >
-                  {busyId === selected.id ? 'Sharing…' : 'Share Instant Link'}
+                  {busyId === selected.id ? 'Sharing…' : `Share (${defaultTier.toUpperCase()})`}
                 </button>
               )}
               <button
@@ -409,7 +439,7 @@ export function LibraryView(props: LibraryViewProps) {
             <div style={{ fontSize: 13, color: '#4b5563' }}>
               {selected.share?.status === 'active'
                 ? `Shared link: ${selected.share.shareUrl}`
-                : 'Stored locally. Share anytime for an instant 45-day free link + QR.'}
+                : 'Stored locally. Share anytime as Free (45d), BYO (Permanent 4K), or Paid ($10/mo 2K).'}
             </div>
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
               <span style={{ fontSize: 12, color: '#6b7280' }}>Speed:</span>
@@ -436,7 +466,7 @@ export function LibraryView(props: LibraryViewProps) {
         </section>
       )}
 
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
         <input
           type="search"
           value={props.search}
@@ -444,28 +474,61 @@ export function LibraryView(props: LibraryViewProps) {
           placeholder="Search local recordings…"
           style={{
             flex: 1,
-            maxWidth: 360,
+            minWidth: 220,
+            maxWidth: 340,
             padding: '8px 12px',
             borderRadius: 8,
             border: '1px solid #d1d5db',
             fontSize: 14,
           }}
         />
-        <button
-          type="button"
-          onClick={props.onNewRecording}
-          style={{
-            padding: '8px 16px',
-            borderRadius: 8,
-            border: 'none',
-            background: '#dc2626',
-            color: '#fff',
-            fontWeight: 600,
-            cursor: 'pointer',
-          }}
-        >
-          + New Recording
-        </button>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <label style={{ fontSize: 13, color: '#374151', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <span>Share via:</span>
+            <select
+              value={defaultTier}
+              onChange={(e) => setDefaultTier(e.target.value as StorageTier)}
+              style={{ padding: '6px 8px', borderRadius: 8, border: '1px solid #d1d5db', fontSize: 13 }}
+            >
+              <option value="free">Free (45d · 1080p)</option>
+              <option value="byo">
+                BYO Permanent (4K){props.byoConfigured ? ' ✓' : ' — setup needed'}
+              </option>
+              <option value="paid">
+                Paid 2K ($10/mo){props.paidActive ? ' ✓' : ' — upgrade'}
+              </option>
+            </select>
+          </label>
+          <button
+            type="button"
+            onClick={props.onOpenStoragePlan}
+            style={{
+              padding: '7px 10px',
+              borderRadius: 8,
+              border: '1px solid #d1d5db',
+              background: '#fff',
+              fontSize: 12,
+              cursor: 'pointer',
+            }}
+          >
+            Storage &amp; Plan
+          </button>
+          <button
+            type="button"
+            onClick={props.onNewRecording}
+            style={{
+              padding: '8px 16px',
+              borderRadius: 8,
+              border: 'none',
+              background: '#dc2626',
+              color: '#fff',
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            + New Recording
+          </button>
+        </div>
       </div>
 
       {props.recordings.length === 0 ? (

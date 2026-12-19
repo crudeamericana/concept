@@ -5,13 +5,15 @@ import type {
   LocalRecording,
   RecoverableSession,
   ShareProgressEvent,
+  StorageTier,
 } from '@freeloom/shared';
 import { AiModelsView } from './AiModelsView.js';
 import { EditorView } from './EditorView.js';
 import { LibraryView } from './LibraryView.js';
 import { RecorderView } from './RecorderView.js';
+import { StorageBillingView } from './StorageBillingView.js';
 
-type ActiveTab = 'record' | 'library' | 'editor' | 'ai';
+type ActiveTab = 'record' | 'library' | 'editor' | 'ai' | 'storage';
 
 export function App() {
   const api = window.freeloom;
@@ -23,9 +25,19 @@ export function App() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [shareProgress, setShareProgress] = useState<Record<string, ShareProgressEvent>>({});
+  const [byoConfigured, setByoConfigured] = useState(false);
+  const [paidActive, setPaidActive] = useState(false);
+
   const [showSettings, setShowSettings] = useState(false);
   const [settings, setSettings] = useState<DesktopSettings>({ apiBaseUrl: 'http://localhost:8787' });
   const [draftApiUrl, setDraftApiUrl] = useState('http://localhost:8787');
+
+  const refreshStorageStatus = useCallback(async () => {
+    if (!api) return;
+    const [byo, acc] = await Promise.all([api.getByoConfig(), api.getAccountInfo()]);
+    setByoConfigured(byo.configured);
+    setPaidActive(acc?.plan === 'paid');
+  }, [api]);
 
   const refreshLibrary = useCallback(
     async (query?: string) => {
@@ -48,6 +60,7 @@ export function App() {
       setDraftApiUrl(s.apiBaseUrl);
     });
     void refreshLibrary(search);
+    void refreshStorageStatus();
 
     const unsub = api.onShareProgress((evt) => {
       setShareProgress((prev) => ({ ...prev, [evt.recordingId]: evt }));
@@ -56,12 +69,12 @@ export function App() {
       }
     });
     return () => unsub();
-  }, [api, refreshLibrary, search]);
+  }, [api, refreshLibrary, refreshStorageStatus, search]);
 
   const editingRecording = recordings.find((r) => r.id === editingId) ?? null;
 
   return (
-    <div style={{ fontFamily: 'system-ui, sans-serif', maxWidth: 1040, margin: '0 auto', padding: '20px 24px 40px' }}>
+    <div style={{ fontFamily: 'system-ui, sans-serif', maxWidth: 1080, margin: '0 auto', padding: '20px 24px 40px' }}>
       <header
         style={{
           display: 'flex',
@@ -70,11 +83,13 @@ export function App() {
           borderBottom: '1px solid #e5e7eb',
           paddingBottom: 14,
           marginBottom: 20,
+          gap: 12,
+          flexWrap: 'wrap',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
           <h1 style={{ margin: 0, fontSize: 20 }}>Free Loom Desktop</h1>
-          <nav style={{ display: 'flex', gap: 6 }}>
+          <nav style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button
               type="button"
               onClick={() => setTab('record')}
@@ -141,14 +156,29 @@ export function App() {
             >
               AI Models
             </button>
+            <button
+              type="button"
+              onClick={() => setTab('storage')}
+              style={{
+                padding: '6px 14px',
+                borderRadius: 8,
+                border: '1px solid #d1d5db',
+                background: tab === 'storage' ? '#6d28d9' : '#fff',
+                color: tab === 'storage' ? '#fff' : '#111827',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              Storage &amp; Plan
+            </button>
           </nav>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 12, color: '#6b7280' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12, color: '#6b7280' }}>
           <span>
             {ffmpegCaps
               ? ffmpegCaps.available
-                ? `FFmpeg ready (${ffmpegCaps.preferredH264Encoder ?? 'none'})`
+                ? `FFmpeg (${ffmpegCaps.preferredH264Encoder ?? 'none'})`
                 : 'FFmpeg not found'
               : 'Checking FFmpeg…'}
           </span>
@@ -165,7 +195,7 @@ export function App() {
               fontSize: 12,
             }}
           >
-            Settings
+            API
           </button>
         </div>
       </header>
@@ -201,6 +231,7 @@ export function App() {
               setSettings(updated);
               setDraftApiUrl(updated.apiBaseUrl);
               setShowSettings(false);
+              await refreshStorageStatus();
             }}
             style={{
               padding: '6px 12px',
@@ -226,6 +257,8 @@ export function App() {
         />
       ) : tab === 'ai' ? (
         <AiModelsView />
+      ) : tab === 'storage' ? (
+        <StorageBillingView onStatusChanged={refreshStorageStatus} />
       ) : tab === 'editor' && editingRecording ? (
         <EditorView
           recording={editingRecording}
@@ -238,7 +271,7 @@ export function App() {
             if (!api) return;
             setSelectedId(recId);
             setTab('library');
-            await api.shareRecording(recId, 'free');
+            await api.shareRecording(recId, paidActive ? 'paid' : byoConfigured ? 'byo' : 'free');
             await refreshLibrary(search);
           }}
         />
@@ -249,6 +282,8 @@ export function App() {
           selectedId={selectedId}
           search={search}
           shareProgress={shareProgress}
+          byoConfigured={byoConfigured}
+          paidActive={paidActive}
           onSearchChange={setSearch}
           onSelect={setSelectedId}
           onEdit={(id) => {
@@ -270,10 +305,11 @@ export function App() {
           onReveal={async (id) => {
             await api?.revealRecordingInFolder(id);
           }}
-          onShareFree={async (id) => {
+          onShare={async (id, tier: StorageTier) => {
             if (!api) return null;
-            const res = await api.shareRecording(id, 'free');
+            const res = await api.shareRecording(id, tier);
             await refreshLibrary(search);
+            await refreshStorageStatus();
             return {
               title: res.recording.title,
               shareUrl: res.shareUrl,
@@ -284,6 +320,7 @@ export function App() {
             if (!api) return;
             await api.unpublishRecording(id);
             await refreshLibrary(search);
+            await refreshStorageStatus();
           }}
           onRecover={async (sessionId) => {
             if (!api) return;
@@ -296,6 +333,7 @@ export function App() {
             await api.discardRecoverableSession(sessionId);
             await refreshLibrary(search);
           }}
+          onOpenStoragePlan={() => setTab('storage')}
           onNewRecording={() => setTab('record')}
         />
       )}
