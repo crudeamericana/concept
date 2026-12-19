@@ -6,10 +6,11 @@ import type {
   RecoverableSession,
   ShareProgressEvent,
 } from '@freeloom/shared';
+import { EditorView } from './EditorView.js';
 import { LibraryView } from './LibraryView.js';
 import { RecorderView } from './RecorderView.js';
 
-type ActiveTab = 'record' | 'library';
+type ActiveTab = 'record' | 'library' | 'editor';
 
 export function App() {
   const api = window.freeloom;
@@ -18,6 +19,7 @@ export function App() {
   const [recordings, setRecordings] = useState<LocalRecording[]>([]);
   const [recoverable, setRecoverable] = useState<RecoverableSession[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [shareProgress, setShareProgress] = useState<Record<string, ShareProgressEvent>>({});
   const [showSettings, setShowSettings] = useState(false);
@@ -54,6 +56,8 @@ export function App() {
     });
     return () => unsub();
   }, [api, refreshLibrary, search]);
+
+  const editingRecording = recordings.find((r) => r.id === editingId) ?? null;
 
   return (
     <div style={{ fontFamily: 'system-ui, sans-serif', maxWidth: 1040, margin: '0 auto', padding: '20px 24px 40px' }}>
@@ -104,6 +108,23 @@ export function App() {
               Library ({recordings.length})
               {recoverable.length > 0 ? ` · ${recoverable.length} unsaved` : ''}
             </button>
+            {editingRecording && (
+              <button
+                type="button"
+                onClick={() => setTab('editor')}
+                style={{
+                  padding: '6px 14px',
+                  borderRadius: 8,
+                  border: '1px solid #d1d5db',
+                  background: tab === 'editor' ? '#2563eb' : '#fff',
+                  color: tab === 'editor' ? '#fff' : '#111827',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                Editor
+              </button>
+            )}
           </nav>
         </div>
 
@@ -187,6 +208,21 @@ export function App() {
             setTab('library');
           }}
         />
+      ) : tab === 'editor' && editingRecording ? (
+        <EditorView
+          recording={editingRecording}
+          onBack={() => setTab('library')}
+          onSaved={async () => {
+            await refreshLibrary(search);
+          }}
+          onShareAfterSave={async (recId) => {
+            if (!api) return;
+            setSelectedId(recId);
+            setTab('library');
+            await api.shareRecording(recId, 'free');
+            await refreshLibrary(search);
+          }}
+        />
       ) : (
         <LibraryView
           recordings={recordings}
@@ -196,6 +232,10 @@ export function App() {
           shareProgress={shareProgress}
           onSearchChange={setSearch}
           onSelect={setSelectedId}
+          onEdit={(id) => {
+            setEditingId(id);
+            setTab('editor');
+          }}
           onRename={async (id, title) => {
             if (!api) return;
             await api.renameRecording(id, title);
@@ -205,6 +245,7 @@ export function App() {
             if (!api) return;
             await api.deleteRecording(id);
             if (selectedId === id) setSelectedId(null);
+            if (editingId === id) setEditingId(null);
             await refreshLibrary(search);
           }}
           onReveal={async (id) => {

@@ -16,6 +16,7 @@ interface LibraryViewProps {
   shareProgress: Record<string, ShareProgressEvent>;
   onSearchChange: (value: string) => void;
   onSelect: (id: string | null) => void;
+  onEdit: (id: string) => void;
   onRename: (id: string, title: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onReveal: (id: string) => Promise<void>;
@@ -370,6 +371,13 @@ export function LibraryView(props: LibraryViewProps) {
               )}
               <button
                 type="button"
+                onClick={() => props.onEdit(selected.id)}
+                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', fontWeight: 600, cursor: 'pointer' }}
+              >
+                Edit
+              </button>
+              <button
+                type="button"
                 onClick={() => void props.onReveal(selected.id)}
                 style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
               >
@@ -641,6 +649,13 @@ export function LibraryView(props: LibraryViewProps) {
                       </button>
                     )}
 
+                    <button
+                      type="button"
+                      onClick={() => props.onEdit(rec.id)}
+                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', fontWeight: 600, cursor: 'pointer' }}
+                    >
+                      Edit
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
