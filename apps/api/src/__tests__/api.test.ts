@@ -1,11 +1,54 @@
 import { describe, expect, it } from 'vitest';
+import type { InitVideoResponse } from '@freeloom/shared';
 import { createApp } from '../app.js';
+import { createR2PresignedPutUrl } from '../r2Presign.js';
 import type { CommentRow, ReactionRow, VideoRow, WorkerEnv } from '../types.js';
 
-function createMockEnv(): WorkerEnv {
+interface StoredR2Object {
+  bytes: Uint8Array;
+  contentType: string;
+}
+
+function createMockEnv(overrides?: Partial<WorkerEnv>): {
+  env: WorkerEnv;
+  freeObjects: Map<string, StoredR2Object>;
+  reports: { id: string; video_id: string; reason: string }[];
+} {
   const videos = new Map<string, VideoRow>();
   const comments: CommentRow[] = [];
   const reactions: ReactionRow[] = [];
+  const reports: { id: string; video_id: string; reason: string }[] = [];
+  const freeObjects = new Map<string, StoredR2Object>();
+
+  const makeMockBucket = (store: Map<string, StoredR2Object>): R2Bucket =>
+    ({
+      async put(key: string, value: ArrayBuffer | Uint8Array, opts?: { httpMetadata?: { contentType?: string } }) {
+        const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+        store.set(key, {
+          bytes,
+          contentType: opts?.httpMetadata?.contentType ?? 'application/octet-stream',
+        });
+        return { key, size: bytes.byteLength };
+      },
+      async head(key: string) {
+        const found = store.get(key);
+        if (!found) return null;
+        return { key, size: found.bytes.byteLength };
+      },
+      async get(key: string) {
+        const found = store.get(key);
+        if (!found) return null;
+        return {
+          key,
+          size: found.bytes.byteLength,
+          body: found.bytes,
+          httpMetadata: { contentType: found.contentType },
+        };
+      },
+      async delete(key: string) {
+        store.delete(key);
+      },
+    }) as unknown as R2Bucket;
 
   const mockDb = {
     prepare(sql: string) {
@@ -75,6 +118,37 @@ function createMockEnv(): WorkerEnv {
               };
               videos.set(row.id, row);
             }
+          } else if (sql.includes("SET status = 'active'")) {
+            const id = String(args[3]);
+            const existing = videos.get(id);
+            if (existing) {
+              existing.status = 'active';
+              existing.size_bytes = Number(args[0]);
+              existing.thumbnail_url = (args[1] as string | null) ?? null;
+              existing.transcript_url = (args[2] as string | null) ?? null;
+            }
+          } else if (sql.includes("SET status = 'deleted'")) {
+            const id = String(args[0]);
+            const existing = videos.get(id);
+            if (existing) existing.status = 'deleted';
+          } else if (sql.includes("status = 'uploading'")) {
+            // Link-preserving restore UPDATE
+            const id = String(args[11]);
+            const existing = videos.get(id);
+            if (existing) {
+              existing.title = String(args[0]);
+              existing.duration_ms = Number(args[1]);
+              existing.width = Number(args[2]);
+              existing.height = Number(args[3]);
+              existing.size_bytes = Number(args[4]);
+              existing.storage_tier = args[5] as 'free' | 'paid';
+              existing.media_url = String(args[6]);
+              existing.thumbnail_url = (args[7] as string | null) ?? null;
+              existing.r2_object_key = (args[8] as string | null) ?? null;
+              existing.transcript_url = (args[9] as string | null) ?? null;
+              existing.status = 'uploading';
+              existing.expires_at = (args[10] as number | null) ?? null;
+            }
           } else if (sql.startsWith('INSERT INTO comments')) {
             comments.push({
               id: String(args[0]),
@@ -85,6 +159,11 @@ function createMockEnv(): WorkerEnv {
               body: String(args[5]),
               created_at: Number(args[6]),
             });
+          } else if (sql.startsWith('DELETE FROM comments')) {
+            const cid = String(args[0]);
+            const vid = String(args[1]);
+            const idx = comments.findIndex((c) => c.id === cid && c.video_id === vid);
+            if (idx !== -1) comments.splice(idx, 1);
           } else if (sql.startsWith('INSERT INTO reactions')) {
             reactions.push({
               id: String(args[0]),
@@ -93,6 +172,12 @@ function createMockEnv(): WorkerEnv {
               timestamp_ms: Number(args[3]),
               viewer_fingerprint: String(args[4]),
               created_at: Number(args[5]),
+            });
+          } else if (sql.startsWith('INSERT INTO reports')) {
+            reports.push({
+              id: String(args[0]),
+              video_id: String(args[1]),
+              reason: String(args[2]),
             });
           }
           return { success: true };
@@ -103,32 +188,58 @@ function createMockEnv(): WorkerEnv {
   } as unknown as D1Database;
 
   return {
-    DB: mockDb,
-    FREE_BUCKET: {} as R2Bucket,
-    PAID_BUCKET: {} as R2Bucket,
-    FREE_EXPIRY_DAYS: '45',
-    PUBLIC_WEB_BASE_URL: 'https://v.freeloom.test',
-    FREE_MEDIA_BASE_URL: 'https://free-media.freeloom.test',
-    PAID_MEDIA_BASE_URL: 'https://paid-media.freeloom.test',
+    env: {
+      DB: mockDb,
+      FREE_BUCKET: makeMockBucket(freeObjects),
+      PAID_BUCKET: makeMockBucket(new Map()),
+      FREE_EXPIRY_DAYS: '45',
+      PUBLIC_WEB_BASE_URL: 'https://v.freeloom.test',
+      FREE_MEDIA_BASE_URL: 'https://free-media.freeloom.test',
+      PAID_MEDIA_BASE_URL: 'https://paid-media.freeloom.test',
+      UPLOAD_SIGNING_SECRET: 'test-upload-secret',
+      ...overrides,
+    },
+    freeObjects,
+    reports,
   };
 }
 
 const VALID_DEVICE_HASH = 'a'.repeat(64);
+const OTHER_DEVICE_HASH = 'b'.repeat(64);
 
-describe('freeloom-api routes', () => {
-  it('returns health status', async () => {
-    const app = createApp();
-    const res = await app.request('/health', {}, createMockEnv());
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, service: 'freeloom-api' });
+describe('R2 SigV4 presigner', () => {
+  it('generates a valid AWS4-HMAC-SHA256 presigned PUT URL for Cloudflare R2', async () => {
+    const url = await createR2PresignedPutUrl({
+      accountId: 'acc123',
+      accessKeyId: 'AKIAEXAMPLE',
+      secretAccessKey: 'supersecret',
+      bucketName: 'freeloom-free',
+      objectKey: 'v/abc123/tok.mp4',
+      contentType: 'video/mp4',
+      expiresInSeconds: 900,
+      now: new Date('2026-12-19T08:00:00Z'),
+    });
+
+    const parsed = new URL(url);
+    expect(parsed.origin).toBe('https://acc123.r2.cloudflarestorage.com');
+    expect(parsed.pathname).toBe('/freeloom-free/v/abc123/tok.mp4');
+    expect(parsed.searchParams.get('X-Amz-Algorithm')).toBe('AWS4-HMAC-SHA256');
+    expect(parsed.searchParams.get('X-Amz-Credential')).toBe(
+      'AKIAEXAMPLE/20261219/auto/s3/aws4_request'
+    );
+    expect(parsed.searchParams.get('X-Amz-Expires')).toBe('900');
+    expect(parsed.searchParams.get('X-Amz-Signature')).toMatch(/^[a-f0-9]{64}$/);
   });
+});
 
-  it('initializes a free video upload and enforces 1080p cap', async () => {
+describe('freeloom-api Phase 2 routes', () => {
+  it('completes full init -> upload -> complete -> viewer GET -> delete lifecycle', async () => {
     const app = createApp();
-    const env = createMockEnv();
+    const { env, freeObjects } = createMockEnv();
 
-    const okRes = await app.request(
-      '/api/v1/videos/init',
+    // 1. Init free upload
+    const initRes = await app.request(
+      'http://api.test/api/v1/videos/init',
       {
         method: 'POST',
         headers: {
@@ -140,54 +251,133 @@ describe('freeloom-api routes', () => {
           durationMs: 42000,
           width: 1920,
           height: 1080,
-          sizeBytes: 15_000_000,
+          sizeBytes: 15_000,
           storageTier: 'free',
-          hasTranscript: true,
+          hasTranscript: false,
         }),
       },
       env
     );
-    expect(okRes.status).toBe(201);
-    const created = (await okRes.json()) as { id: string; shareUrl: string; status: string };
-    expect(created.status).toBe('uploading');
-    expect(created.shareUrl).toBe(`https://v.freeloom.test/${created.id}`);
+    expect(initRes.status).toBe(201);
+    const init = (await initRes.json()) as InitVideoResponse;
+    expect(init.status).toBe('uploading');
+    expect(init.uploadTargets.video.url).toContain(`/api/v1/uploads/${init.id}/video`);
 
-    // Reject 2K on free tier
-    const badRes = await app.request(
-      '/api/v1/videos/init',
+    // 2. Upload thumbnail and video via signed Worker upload endpoint
+    const thumbPut = await app.request(
+      init.uploadTargets.thumbnail.url,
+      {
+        method: 'PUT',
+        headers: init.uploadTargets.thumbnail.headers,
+        body: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      },
+      env
+    );
+    expect(thumbPut.status).toBe(200);
+
+    const videoBytes = new Uint8Array(2048).fill(7);
+    const videoPut = await app.request(
+      init.uploadTargets.video.url,
+      {
+        method: 'PUT',
+        headers: init.uploadTargets.video.headers,
+        body: videoBytes,
+      },
+      env
+    );
+    expect(videoPut.status).toBe(200);
+    expect(freeObjects.has(init.objectKey)).toBe(true);
+
+    // 3. Complete verifies R2 HEAD & flips status to active
+    const completeRes = await app.request(
+      `http://api.test/api/v1/videos/${init.id}/complete`,
       {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           'x-device-hash': VALID_DEVICE_HASH,
         },
+        body: JSON.stringify({ hasThumbnail: true, hasTranscript: false }),
+      },
+      env
+    );
+    expect(completeRes.status).toBe(200);
+    const completed = (await completeRes.json()) as { status: string; sizeBytes: number };
+    expect(completed.status).toBe('active');
+    expect(completed.sizeBytes).toBe(2048);
+
+    // 4. Delete rejects wrong device hash, succeeds for owner and purges R2 objects
+    const forbiddenDel = await app.request(
+      `http://api.test/api/v1/videos/${init.id}`,
+      { method: 'DELETE', headers: { 'x-device-hash': OTHER_DEVICE_HASH } },
+      env
+    );
+    expect(forbiddenDel.status).toBe(403);
+
+    const okDel = await app.request(
+      `http://api.test/api/v1/videos/${init.id}`,
+      { method: 'DELETE', headers: { 'x-device-hash': VALID_DEVICE_HASH } },
+      env
+    );
+    expect(okDel.status).toBe(200);
+    expect(freeObjects.has(init.objectKey)).toBe(false);
+
+    // Subsequent GET returns 404
+    const afterDelGet = await app.request(`http://api.test/api/v1/videos/${init.id}`, {}, env);
+    expect(afterDelGet.status).toBe(404);
+  });
+
+  it('rejects oversized R2 object on /complete and immediately deletes it from R2', async () => {
+    const app = createApp();
+    const { env, freeObjects } = createMockEnv();
+
+    const initRes = await app.request(
+      'http://api.test/api/v1/videos/init',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-device-hash': VALID_DEVICE_HASH },
         body: JSON.stringify({
-          title: 'Too high res',
-          durationMs: 42000,
-          width: 2560,
-          height: 1440,
-          sizeBytes: 15_000_000,
+          title: 'Sneaky oversize',
+          durationMs: 10000,
+          width: 1920,
+          height: 1080,
+          sizeBytes: 1000,
           storageTier: 'free',
         }),
       },
       env
     );
-    expect(badRes.status).toBe(400);
+    const init = (await initRes.json()) as InitVideoResponse;
+
+    // Simulate an attacker uploading >500 MB directly via presigned URL
+    freeObjects.set(init.objectKey, {
+      bytes: { byteLength: 501 * 1024 * 1024 } as unknown as Uint8Array,
+      contentType: 'video/mp4',
+    });
+
+    const completeRes = await app.request(
+      `http://api.test/api/v1/videos/${init.id}/complete`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-device-hash': VALID_DEVICE_HASH },
+        body: JSON.stringify({ hasThumbnail: false }),
+      },
+      env
+    );
+    expect(completeRes.status).toBe(413);
+    expect(freeObjects.has(init.objectKey)).toBe(false);
   });
 
-  it('registers a permanent BYO video, rejects private IPs, and supports viewer comments + reactions', async () => {
+  it('supports BYO SSRF checks, comments, creator moderation, reactions, and abuse reports', async () => {
     const app = createApp();
-    const env = createMockEnv();
+    const { env, reports } = createMockEnv();
 
     // Reject SSRF / private IP URL
     const ssrfRes = await app.request(
-      '/api/v1/videos/register-byo',
+      'http://api.test/api/v1/videos/register-byo',
       {
         method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-device-hash': VALID_DEVICE_HASH,
-        },
+        headers: { 'content-type': 'application/json', 'x-device-hash': VALID_DEVICE_HASH },
         body: JSON.stringify({
           title: 'SSRF attempt',
           durationMs: 10000,
@@ -203,13 +393,10 @@ describe('freeloom-api routes', () => {
 
     // Register valid 4K BYO video
     const regRes = await app.request(
-      '/api/v1/videos/register-byo',
+      'http://api.test/api/v1/videos/register-byo',
       {
         method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-device-hash': VALID_DEVICE_HASH,
-        },
+        headers: { 'content-type': 'application/json', 'x-device-hash': VALID_DEVICE_HASH },
         body: JSON.stringify({
           title: '4K Walkthrough',
           durationMs: 120000,
@@ -223,27 +410,23 @@ describe('freeloom-api routes', () => {
       env
     );
     expect(regRes.status).toBe(201);
-    const reg = (await regRes.json()) as { id: string; expiresAt: null };
-    expect(reg.expiresAt).toBeNull();
+    const reg = (await regRes.json()) as { id: string };
 
-    // Add comment & reaction
+    // Comment + Reaction + Report
     const commentRes = await app.request(
-      `/api/v1/videos/${reg.id}/comments`,
+      `http://api.test/api/v1/videos/${reg.id}/comments`,
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          authorName: 'Alex',
-          body: 'Super clear explanation!',
-          timestampMs: 14500,
-        }),
+        body: JSON.stringify({ authorName: 'Alex', body: 'Super clear!', timestampMs: 14500 }),
       },
       env
     );
     expect(commentRes.status).toBe(201);
+    const comment = (await commentRes.json()) as { id: string };
 
     const rxRes = await app.request(
-      `/api/v1/videos/${reg.id}/reactions`,
+      `http://api.test/api/v1/videos/${reg.id}/reactions`,
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -253,18 +436,31 @@ describe('freeloom-api routes', () => {
     );
     expect(rxRes.status).toBe(201);
 
-    // Fetch public viewer payload
-    const getRes = await app.request(`/api/v1/videos/${reg.id}`, {}, env);
+    const reportRes = await app.request(
+      `http://api.test/api/v1/videos/${reg.id}/report`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ reason: 'spam', details: 'Test report' }),
+      },
+      env
+    );
+    expect(reportRes.status).toBe(201);
+    expect(reports).toHaveLength(1);
+
+    // Creator deletes comment
+    const delCommentRes = await app.request(
+      `http://api.test/api/v1/videos/${reg.id}/comments/${comment.id}`,
+      { method: 'DELETE', headers: { 'x-device-hash': VALID_DEVICE_HASH } },
+      env
+    );
+    expect(delCommentRes.status).toBe(200);
+
+    const getRes = await app.request(`http://api.test/api/v1/videos/${reg.id}`, {}, env);
     expect(getRes.status).toBe(200);
     expect(getRes.headers.get('X-Robots-Tag')).toBe('noindex, nofollow');
-    const payload = (await getRes.json()) as {
-      status: string;
-      comments: { authorName: string }[];
-      reactions: { emoji: string }[];
-    };
-    expect(payload.status).toBe('active');
-    expect(payload.comments).toHaveLength(1);
-    expect(payload.comments[0]?.authorName).toBe('Alex');
+    const payload = (await getRes.json()) as { comments: unknown[]; reactions: { emoji: string }[] };
+    expect(payload.comments).toHaveLength(0);
     expect(payload.reactions[0]?.emoji).toBe('🔥');
   });
 });

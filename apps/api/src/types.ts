@@ -6,6 +6,14 @@ export interface WorkerEnv {
   PUBLIC_WEB_BASE_URL?: string;
   FREE_MEDIA_BASE_URL?: string;
   PAID_MEDIA_BASE_URL?: string;
+  FREE_BUCKET_NAME?: string;
+  PAID_BUCKET_NAME?: string;
+  // Optional R2 S3 API credentials for direct client-to-R2 SigV4 presigned PUTs
+  R2_ACCOUNT_ID?: string;
+  R2_ACCESS_KEY_ID?: string;
+  R2_SECRET_ACCESS_KEY?: string;
+  // Secret for Worker-proxied upload tokens in local wrangler dev
+  UPLOAD_SIGNING_SECRET?: string;
 }
 
 export interface VideoRow {
