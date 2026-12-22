@@ -33,8 +33,10 @@ export function App() {
   const [checkingUpdates, setCheckingUpdates] = useState(false);
 
   const [showSettings, setShowSettings] = useState(false);
-  const [settings, setSettings] = useState<DesktopSettings>({ apiBaseUrl: 'http://localhost:8787' });
-  const [draftApiUrl, setDraftApiUrl] = useState('http://localhost:8787');
+  const [settings, setSettings] = useState<DesktopSettings>({
+    apiBaseUrl: 'https://yarn-api.inkandinvite-co.workers.dev',
+  });
+  const [draftApiUrl, setDraftApiUrl] = useState('https://yarn-api.inkandinvite-co.workers.dev');
 
   const refreshStorageStatus = useCallback(async () => {
     if (!api) return;

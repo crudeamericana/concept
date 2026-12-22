@@ -15,7 +15,7 @@ export interface SafeStorageAdapter {
 }
 
 const DEFAULT_API_BASE_URL =
-  process.env.YARN_API_BASE_URL?.trim() || 'http://localhost:8787';
+  process.env.YARN_API_BASE_URL?.trim() || 'https://yarn-api.inkandinvite-co.workers.dev';
 
 const EMPTY_BYO_PUBLIC_CONFIG: ByoPublicConfig = {
   configured: false,

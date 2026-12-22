@@ -11,8 +11,8 @@ enabled = true
 [vars]
 FREE_EXPIRY_DAYS = "45"
 PUBLIC_WEB_BASE_URL = "https://yarn-web-eu6.pages.dev"
-FREE_MEDIA_BASE_URL = "https://free-media.yarn.example"
-PAID_MEDIA_BASE_URL = "https://paid-media.yarn.example"
+FREE_MEDIA_BASE_URL = "https://pub-95ca33dd153946cb8586c359773b3d15.r2.dev"
+PAID_MEDIA_BASE_URL = "https://pub-c27350b2a0cc4cae83c8d472da8c51da.r2.dev"
 
 [[d1_databases]]
 binding = "DB"

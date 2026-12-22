@@ -72,26 +72,39 @@ async function fetchWin32X64() {
   await mkdir(extractDir, { recursive: true });
   await downloadFile(BTBN_WIN64_LGPL_URL, zipPath);
 
+  const zipStat = await stat(zipPath);
+  console.log(`Downloaded win64 LGPL zip (${Math.round(zipStat.size / 1e6)} MB)`);
+
   if (process.platform === 'win32') {
-    await execFileAsync('powershell.exe', [
-      '-NoProfile',
-      '-Command',
-      `Expand-Archive -Force -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}'`,
-    ]);
+    await execFileAsync('tar.exe', ['-xf', zipPath, '-C', extractDir]);
   } else {
     await execFileAsync('unzip', ['-q', '-o', zipPath, '-d', extractDir]);
   }
 
   const { readdir, copyFile } = await import('node:fs/promises');
-  const entries = await readdir(extractDir);
-  const rootFolder = entries.find((e) => e.toLowerCase().startsWith('ffmpeg'));
-  if (!rootFolder) {
-    throw new Error(`Unexpected archive layout in ${zipPath}: ${entries.join(', ')}`);
+  async function findFileRecursive(dir, filename) {
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        const hit = await findFileRecursive(full, filename);
+        if (hit) return hit;
+      } else if (entry.name.toLowerCase() === filename.toLowerCase()) {
+        return full;
+      }
+    }
+    return null;
   }
 
-  await copyFile(path.join(extractDir, rootFolder, 'bin', 'ffmpeg.exe'), binPath);
-  const srcLicense = path.join(extractDir, rootFolder, 'LICENSE.txt');
-  if (existsSync(srcLicense)) {
+  const foundExe = await findFileRecursive(extractDir, 'ffmpeg.exe');
+  if (!foundExe) {
+    const top = await readdir(extractDir);
+    throw new Error(`ffmpeg.exe not found inside ${zipPath} (top-level entries: ${top.join(', ')})`);
+  }
+
+  await copyFile(foundExe, binPath);
+  const srcLicense = await findFileRecursive(extractDir, 'LICENSE.txt');
+  if (srcLicense) {
     await copyFile(srcLicense, licensePath);
   } else {
     await writeFile(licensePath, 'FFmpeg LGPL build from https://github.com/BtbN/FFmpeg-Builds\n');
