@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { MediaPermissionsStatus, PermissionState } from '@freeloom/shared';
+import type { MediaPermissionsStatus, PermissionState } from '@yarn/shared';
 
 function statusBadge(state: PermissionState): { bg: string; fg: string; label: string } {
   if (state === 'granted') return { bg: '#dcfce7', fg: '#166534', label: 'Granted' };
@@ -14,7 +14,7 @@ function statusBadge(state: PermissionState): { bg: string; fg: string; label: s
  * with direct System Settings deep links. Automatically hides once all permissions are granted.
  */
 export function PermissionsBanner() {
-  const api = window.freeloom;
+  const api = window.yarn;
   const [status, setStatus] = useState<MediaPermissionsStatus | null>(null);
   const [dismissed, setDismissed] = useState(false);
 
@@ -43,7 +43,7 @@ export function PermissionsBanner() {
       title: 'Screen Recording',
       state: status.screen,
       canPrompt: false,
-      hint: 'Enable Free Loom in System Settings → Privacy & Security → Screen Recording, then restart.',
+      hint: 'Enable Yarn in System Settings → Privacy & Security → Screen Recording, then restart.',
     },
     {
       kind: 'camera',
@@ -64,27 +64,27 @@ export function PermissionsBanner() {
   return (
     <section
       style={{
-        background: '#eff6ff',
-        border: '1px solid #bfdbfe',
+        background: 'var(--accent-soft)',
+        border: '1px solid var(--accent-border)',
         borderRadius: 12,
         padding: 14,
         fontSize: 13,
       }}
     >
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-        <strong style={{ color: '#1e3a8a' }}>Permissions Setup ({status.platform})</strong>
+        <strong style={{ color: 'var(--ink)' }}>Permissions Setup ({status.platform})</strong>
         <div style={{ display: 'flex', gap: 8 }}>
           <button
             type="button"
             onClick={() => void refresh()}
-            style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid #93c5fd', background: '#fff', fontSize: 12, cursor: 'pointer' }}
+            className="yarn-chip-btn"
           >
             Re-check
           </button>
           <button
             type="button"
             onClick={() => setDismissed(true)}
-            style={{ padding: '4px 8px', borderRadius: 6, border: 'none', background: 'transparent', color: '#6b7280', fontSize: 12, cursor: 'pointer' }}
+            style={{ padding: '4px 8px', borderRadius: 6, border: 'none', background: 'transparent', color: 'var(--ink-muted)', fontSize: 12, cursor: 'pointer' }}
           >
             Dismiss
           </button>
@@ -98,8 +98,8 @@ export function PermissionsBanner() {
             <div
               key={item.kind}
               style={{
-                background: '#fff',
-                border: '1px solid #dbeafe',
+                background: 'var(--bg-surface)',
+                border: '1px solid var(--border)',
                 borderRadius: 8,
                 padding: 10,
                 display: 'flex',
@@ -123,7 +123,7 @@ export function PermissionsBanner() {
                         await api?.requestMediaPermission(item.kind as 'camera' | 'microphone');
                         await refresh();
                       }}
-                      style={{ padding: '4px 8px', borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', fontSize: 11, cursor: 'pointer' }}
+                      style={{ padding: '4px 8px', borderRadius: 6, border: 'none', background: 'var(--ink)', color: 'var(--bg-surface)', fontSize: 11, cursor: 'pointer' }}
                     >
                       Allow
                     </button>

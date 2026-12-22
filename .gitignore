@@ -10,6 +10,7 @@ release/
 build/
 !apps/desktop/build/
 !apps/desktop/build/**
+apps/desktop/resources/bin/
 .wrangler/
 .vite/
 

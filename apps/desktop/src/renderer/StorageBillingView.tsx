@@ -7,7 +7,7 @@ import {
   type ByoProviderPreset,
   type ByoPublicConfig,
   type UserAccountInfo,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 
 interface StorageBillingViewProps {
   onStatusChanged: () => Promise<void>;
@@ -21,7 +21,7 @@ function formatGb(bytes: number): string {
 }
 
 export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps) {
-  const api = window.freeloom;
+  const api = window.yarn;
 
   // BYO state
   const [byoPublic, setByoPublic] = useState<ByoPublicConfig | null>(null);
@@ -32,7 +32,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
   const [accessKeyId, setAccessKeyId] = useState('');
   const [secretAccessKey, setSecretAccessKey] = useState('');
   const [publicBaseUrl, setPublicBaseUrl] = useState('');
-  const [keyPrefix, setKeyPrefix] = useState('freeloom');
+  const [keyPrefix, setKeyPrefix] = useState('yarn');
   const [byoBusy, setByoBusy] = useState(false);
   const [byoMessage, setByoMessage] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<ByoConnectionTestResult | null>(null);
@@ -77,7 +77,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
       accessKeyId: accessKeyId.trim(),
       secretAccessKey: secretAccessKey.trim(),
       publicBaseUrl: publicBaseUrl.trim(),
-      keyPrefix: keyPrefix.trim() || 'freeloom',
+      keyPrefix: keyPrefix.trim() || 'yarn',
     };
   }
 
@@ -159,41 +159,41 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       {/* Tier Comparison Strip */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
-        <div style={{ border: '1px solid #e5e7eb', borderRadius: 10, padding: 14, background: '#fff' }}>
-          <div style={{ fontSize: 12, color: '#1d4ed8', fontWeight: 700 }}>FREE HOSTED · $0</div>
+        <div style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 14, background: 'var(--bg-surface)' }}>
+          <div style={{ fontSize: 12, color: 'var(--ink-secondary)', fontWeight: 700 }}>FREE HOSTED · $0</div>
           <div style={{ fontSize: 15, fontWeight: 700, marginTop: 4 }}>Instant 45-day Links</div>
-          <p style={{ fontSize: 12, color: '#4b5563', margin: '6px 0 0' }}>
+          <p style={{ fontSize: 12, color: 'var(--ink-secondary)', margin: '6px 0 0' }}>
             Up to 1080p, no account required. Restore expired links anytime from your local library.
           </p>
         </div>
-        <div style={{ border: '1px solid #bbf7d0', borderRadius: 10, padding: 14, background: '#f0fdf4' }}>
-          <div style={{ fontSize: 12, color: '#166534', fontWeight: 700 }}>BYO STORAGE · $0</div>
+        <div style={{ border: '1px solid var(--success-border)', borderRadius: 10, padding: 14, background: 'var(--success-soft)' }}>
+          <div style={{ fontSize: 12, color: 'var(--success)', fontWeight: 700 }}>BYO STORAGE · $0</div>
           <div style={{ fontSize: 15, fontWeight: 700, marginTop: 4 }}>Permanent Links Forever</div>
-          <p style={{ fontSize: 12, color: '#14532d', margin: '6px 0 0' }}>
+          <p style={{ fontSize: 12, color: 'var(--ink-secondary)', margin: '6px 0 0' }}>
             Connect your own Cloudflare R2, S3, or B2 bucket. Uncapped quality (incl. 4K), $0 to us.
           </p>
         </div>
-        <div style={{ border: '1px solid #ddd6fe', borderRadius: 10, padding: 14, background: '#faf5ff' }}>
-          <div style={{ fontSize: 12, color: '#5b21b6', fontWeight: 700 }}>PAID HOSTING · $10/mo</div>
+        <div style={{ border: '1px solid var(--accent-border)', borderRadius: 10, padding: 14, background: 'var(--accent-soft)' }}>
+          <div style={{ fontSize: 12, color: 'var(--accent)', fontWeight: 700 }}>PAID HOSTING · $10/mo</div>
           <div style={{ fontSize: 15, fontWeight: 700, marginTop: 4 }}>Permanent 2K · Zero Setup</div>
-          <p style={{ fontSize: 12, color: '#4c1d95', margin: '6px 0 0' }}>
+          <p style={{ fontSize: 12, color: 'var(--ink-secondary)', margin: '6px 0 0' }}>
             No expiry, up to 2K (1440p), 250 GB fair-use, 30-day grace + BYO migration on cancel.
           </p>
         </div>
       </div>
 
       {/* Section 1: BYO Storage Wizard */}
-      <section style={{ border: '1px solid #e5e7eb', borderRadius: 12, padding: 18, background: '#fff' }}>
+      <section style={{ border: '1px solid var(--border)', borderRadius: 12, padding: 18, background: 'var(--bg-surface)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
           <div>
             <h2 style={{ margin: 0, fontSize: 17 }}>BYO Storage (Own Cloudflare R2 / S3 / B2)</h2>
-            <p style={{ margin: '4px 0 0', fontSize: 12, color: '#4b5563' }}>
+            <p style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--ink-secondary)' }}>
               Credentials stay strictly encrypted in your OS Keychain — video bytes upload directly
               from your computer to your bucket.
             </p>
           </div>
           {byoPublic?.configured && (
-            <span style={{ fontSize: 12, padding: '4px 10px', borderRadius: 999, background: '#dcfce7', color: '#166534', fontWeight: 600 }}>
+            <span style={{ fontSize: 12, padding: '4px 10px', borderRadius: 999, background: '#dcfce7', color: 'var(--success)', fontWeight: 600 }}>
               Connected ({byoPublic.bucketName} · {byoPublic.accessKeyIdPreview})
             </span>
           )}
@@ -211,9 +211,9 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
               style={{
                 padding: '6px 12px',
                 borderRadius: 8,
-                border: '1px solid #d1d5db',
-                background: provider === preset.id ? '#111827' : '#fff',
-                color: provider === preset.id ? '#fff' : '#111827',
+                border: '1px solid var(--border-strong)',
+                background: provider === preset.id ? 'var(--ink)' : 'var(--bg-surface)',
+                color: provider === preset.id ? 'var(--bg-surface)' : 'var(--ink)',
                 fontSize: 12,
                 fontWeight: provider === preset.id ? 600 : 400,
                 cursor: 'pointer',
@@ -224,7 +224,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
           ))}
         </div>
 
-        <p style={{ fontSize: 12, color: '#6b7280', marginTop: 0 }}>{activePreset.notes}</p>
+        <p style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 0 }}>{activePreset.notes}</p>
 
         <form onSubmit={(e) => void handleSaveByo(e)} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, fontSize: 13 }}>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -234,7 +234,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
               value={endpointUrl}
               onChange={(e) => setEndpointUrl(e.target.value)}
               placeholder={activePreset.endpointPlaceholder}
-              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid #d1d5db' }}
+              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -244,7 +244,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
               value={publicBaseUrl}
               onChange={(e) => setPublicBaseUrl(e.target.value)}
               placeholder={activePreset.publicBaseUrlPlaceholder}
-              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid #d1d5db' }}
+              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -253,8 +253,8 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
               required
               value={bucketName}
               onChange={(e) => setBucketName(e.target.value)}
-              placeholder="my-freeloom-videos"
-              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid #d1d5db' }}
+              placeholder="my-yarn-videos"
+              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
             />
           </label>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
@@ -265,7 +265,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                 value={region}
                 onChange={(e) => setRegion(e.target.value)}
                 placeholder="auto"
-                style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid #d1d5db' }}
+                style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
               />
             </label>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -273,8 +273,8 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
               <input
                 value={keyPrefix}
                 onChange={(e) => setKeyPrefix(e.target.value)}
-                placeholder="freeloom"
-                style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid #d1d5db' }}
+                placeholder="yarn"
+                style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
               />
             </label>
           </div>
@@ -285,7 +285,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
               value={accessKeyId}
               onChange={(e) => setAccessKeyId(e.target.value)}
               placeholder={byoPublic?.configured ? byoPublic.accessKeyIdPreview : 'Access key ID'}
-              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid #d1d5db' }}
+              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -296,7 +296,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
               value={secretAccessKey}
               onChange={(e) => setSecretAccessKey(e.target.value)}
               placeholder={byoPublic?.hasSecretKey ? '•••••••• (enter to update)' : 'Secret access key'}
-              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid #d1d5db' }}
+              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
             />
           </label>
 
@@ -323,8 +323,8 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
               style={{
                 padding: '8px 14px',
                 borderRadius: 8,
-                border: '1px solid #d1d5db',
-                background: '#fff',
+                border: '1px solid var(--border-strong)',
+                background: 'var(--bg-surface)',
                 fontWeight: 600,
                 cursor: 'pointer',
               }}
@@ -347,7 +347,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                   padding: '8px 12px',
                   borderRadius: 8,
                   border: '1px solid #fecaca',
-                  background: '#fff',
+                  background: 'var(--bg-surface)',
                   color: '#dc2626',
                   cursor: 'pointer',
                 }}
@@ -387,7 +387,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
             Recommended R2 / S3 CORS Policy (for transcript captions &amp; range playback)
           </summary>
           <div style={{ position: 'relative', marginTop: 8 }}>
-            <pre style={{ background: '#f9fafb', border: '1px solid #e5e7eb', borderRadius: 8, padding: 10, overflowX: 'auto', margin: 0 }}>
+            <pre style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border)', borderRadius: 8, padding: 10, overflowX: 'auto', margin: 0 }}>
               {BYO_RECOMMENDED_CORS_JSON}
             </pre>
             <button
@@ -403,8 +403,8 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                 right: 8,
                 padding: '4px 10px',
                 borderRadius: 6,
-                border: '1px solid #d1d5db',
-                background: '#fff',
+                border: '1px solid var(--border-strong)',
+                background: 'var(--bg-surface)',
                 cursor: 'pointer',
                 fontSize: 11,
               }}
@@ -416,9 +416,9 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
       </section>
 
       {/* Section 2: Optional Account & $10/mo Paid Hosting */}
-      <section style={{ border: '1px solid #e5e7eb', borderRadius: 12, padding: 18, background: '#fff' }}>
+      <section style={{ border: '1px solid var(--border)', borderRadius: 12, padding: 18, background: 'var(--bg-surface)' }}>
         <h2 style={{ margin: '0 0 6px', fontSize: 17 }}>Account &amp; Paid Hosting ($10/month)</h2>
-        <p style={{ margin: '0 0 14px', fontSize: 12, color: '#4b5563' }}>
+        <p style={{ margin: '0 0 14px', fontSize: 12, color: 'var(--ink-secondary)' }}>
           Optional for Free and BYO users. Sign in to unlock permanent 2K hosting with zero bucket
           setup ($10/month).
         </p>
@@ -432,7 +432,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@example.com"
-                style={{ flex: 1, padding: '8px 10px', borderRadius: 8, border: '1px solid #d1d5db', fontSize: 13 }}
+                style={{ flex: 1, padding: '8px 10px', borderRadius: 8, border: '1px solid var(--border-strong)', fontSize: 13 }}
               />
               <button
                 type="submit"
@@ -441,8 +441,8 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                   padding: '8px 14px',
                   borderRadius: 8,
                   border: 'none',
-                  background: '#111827',
-                  color: '#fff',
+                  background: 'var(--ink)',
+                  color: 'var(--bg-surface)',
                   fontWeight: 600,
                   cursor: 'pointer',
                   fontSize: 13,
@@ -459,7 +459,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                   value={magicToken}
                   onChange={(e) => setMagicToken(e.target.value)}
                   placeholder="Paste one-time sign-in token"
-                  style={{ flex: 1, padding: '8px 10px', borderRadius: 8, border: '1px solid #d1d5db', fontSize: 13 }}
+                  style={{ flex: 1, padding: '8px 10px', borderRadius: 8, border: '1px solid var(--border-strong)', fontSize: 13 }}
                 />
                 <button
                   type="submit"
@@ -467,9 +467,8 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                   style={{
                     padding: '8px 14px',
                     borderRadius: 8,
-                    border: 'none',
-                    background: '#2563eb',
-                    color: '#fff',
+                    background: 'var(--ink)',
+                    color: 'var(--bg-surface)',
                     fontWeight: 600,
                     cursor: 'pointer',
                     fontSize: 13,
@@ -493,16 +492,16 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                     borderRadius: 999,
                     background:
                       account.plan === 'paid'
-                        ? '#ede9fe'
+                        ? 'var(--accent-soft)'
                         : account.plan === 'grace'
-                          ? '#fef3c7'
-                          : '#f3f4f6',
+                          ? 'var(--accent-soft)'
+                          : 'var(--bg-chrome)',
                     color:
                       account.plan === 'paid'
-                        ? '#5b21b6'
+                        ? 'var(--accent)'
                         : account.plan === 'grace'
-                          ? '#92400e'
-                          : '#374151',
+                          ? 'var(--accent)'
+                          : 'var(--ink-secondary)',
                     fontWeight: 600,
                   }}
                 >
@@ -517,7 +516,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                 <button
                   type="button"
                   onClick={() => void refresh()}
-                  style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer', fontSize: 12 }}
+                  className="yarn-chip-btn"
                 >
                   Refresh
                 </button>
@@ -528,7 +527,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                     setAccount(null);
                     await onStatusChanged();
                   }}
-                  style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer', fontSize: 12 }}
+                  className="yarn-chip-btn"
                 >
                   Sign Out
                 </button>
@@ -536,22 +535,22 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
             </div>
 
             {account.plan === 'grace' && (
-              <div style={{ background: '#fffbeb', border: '1px solid #fcd34d', borderRadius: 8, padding: 10, fontSize: 12, color: '#92400e' }}>
+              <div style={{ background: 'var(--accent-soft)', border: '1px solid var(--accent-border)', borderRadius: 8, padding: 10, fontSize: 12, color: 'var(--ink)' }}>
                 Your Paid Hosting subscription ended. Your hosted videos remain live during the
                 30-day grace period — resubscribe below or migrate existing links to BYO storage in
                 your Library without breaking any shared URLs.
               </div>
             )}
 
-            <div style={{ fontSize: 12, color: '#4b5563' }}>
+            <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
               Paid hosted storage used: <strong>{formatGb(account.storageUsedBytes)}</strong> /{' '}
               {formatGb(account.storageSoftCapBytes)} fair-use soft cap
-              <div style={{ height: 6, background: '#f3f4f6', borderRadius: 999, marginTop: 4, overflow: 'hidden' }}>
+              <div style={{ height: 6, background: 'var(--bg-chrome)', borderRadius: 999, marginTop: 4, overflow: 'hidden' }}>
                 <div
                   style={{
                     width: `${Math.min(100, Math.round((account.storageUsedBytes / Math.max(1, account.storageSoftCapBytes)) * 100))}%`,
                     height: '100%',
-                    background: '#7c3aed',
+                    background: 'var(--accent-solid)',
                   }}
                 />
               </div>
@@ -573,8 +572,8 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                     padding: '8px 16px',
                     borderRadius: 8,
                     border: 'none',
-                    background: '#6d28d9',
-                    color: '#fff',
+                    background: 'var(--ink)',
+                    color: 'var(--bg-surface)',
                     fontWeight: 600,
                     cursor: 'pointer',
                     fontSize: 13,
@@ -596,8 +595,8 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                   style={{
                     padding: '8px 14px',
                     borderRadius: 8,
-                    border: '1px solid #d1d5db',
-                    background: '#fff',
+                    border: '1px solid var(--border-strong)',
+                    background: 'var(--bg-surface)',
                     fontWeight: 600,
                     cursor: 'pointer',
                     fontSize: 13,

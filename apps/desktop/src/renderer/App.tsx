@@ -7,17 +7,18 @@ import type {
   ShareProgressEvent,
   StorageTier,
   UpdateCheckResult,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 import { AiModelsView } from './AiModelsView.js';
 import { EditorView } from './EditorView.js';
 import { LibraryView } from './LibraryView.js';
 import { RecorderView } from './RecorderView.js';
 import { StorageBillingView } from './StorageBillingView.js';
+import { YarnIcon } from './YarnIcon.js';
 
 type ActiveTab = 'record' | 'library' | 'editor' | 'ai' | 'storage';
 
 export function App() {
-  const api = window.freeloom;
+  const api = window.yarn;
   const [tab, setTab] = useState<ActiveTab>('record');
   const [ffmpegCaps, setFfmpegCaps] = useState<FfmpegCapabilities | null>(null);
   const [recordings, setRecordings] = useState<LocalRecording[]>([]);
@@ -77,51 +78,29 @@ export function App() {
   const editingRecording = recordings.find((r) => r.id === editingId) ?? null;
 
   return (
-    <div style={{ fontFamily: 'system-ui, sans-serif', maxWidth: 1080, margin: '0 auto', padding: '20px 24px 40px' }}>
-      <header
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          borderBottom: '1px solid #e5e7eb',
-          paddingBottom: 14,
-          marginBottom: 20,
-          gap: 12,
-          flexWrap: 'wrap',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
-          <h1 style={{ margin: 0, fontSize: 20 }}>Free Loom Desktop</h1>
-          <nav style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+    <div className="yarn-shell">
+      <header className="yarn-header">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+          <h1 className="yarn-brand">
+            <YarnIcon size={24} />
+            <span>Yarn</span>
+          </h1>
+          <nav className="yarn-segmented" aria-label="Main navigation">
             <button
               type="button"
+              className="yarn-tab"
+              aria-current={tab === 'record' ? 'page' : undefined}
               onClick={() => setTab('record')}
-              style={{
-                padding: '6px 14px',
-                borderRadius: 8,
-                border: '1px solid #d1d5db',
-                background: tab === 'record' ? '#111827' : '#fff',
-                color: tab === 'record' ? '#fff' : '#111827',
-                fontWeight: 600,
-                cursor: 'pointer',
-              }}
             >
               Record
             </button>
             <button
               type="button"
+              className="yarn-tab"
+              aria-current={tab === 'library' ? 'page' : undefined}
               onClick={() => {
                 setTab('library');
                 void refreshLibrary(search);
-              }}
-              style={{
-                padding: '6px 14px',
-                borderRadius: 8,
-                border: '1px solid #d1d5db',
-                background: tab === 'library' ? '#111827' : '#fff',
-                color: tab === 'library' ? '#fff' : '#111827',
-                fontWeight: 600,
-                cursor: 'pointer',
               }}
             >
               Library ({recordings.length})
@@ -130,55 +109,39 @@ export function App() {
             {editingRecording && (
               <button
                 type="button"
+                className="yarn-tab"
+                aria-current={tab === 'editor' ? 'page' : undefined}
                 onClick={() => setTab('editor')}
-                style={{
-                  padding: '6px 14px',
-                  borderRadius: 8,
-                  border: '1px solid #d1d5db',
-                  background: tab === 'editor' ? '#2563eb' : '#fff',
-                  color: tab === 'editor' ? '#fff' : '#111827',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                }}
               >
                 Editor
               </button>
             )}
             <button
               type="button"
+              className="yarn-tab"
+              aria-current={tab === 'ai' ? 'page' : undefined}
               onClick={() => setTab('ai')}
-              style={{
-                padding: '6px 14px',
-                borderRadius: 8,
-                border: '1px solid #d1d5db',
-                background: tab === 'ai' ? '#166534' : '#fff',
-                color: tab === 'ai' ? '#fff' : '#111827',
-                fontWeight: 600,
-                cursor: 'pointer',
-              }}
             >
               AI Models
             </button>
             <button
               type="button"
+              className="yarn-tab"
+              aria-current={tab === 'storage' ? 'page' : undefined}
               onClick={() => setTab('storage')}
-              style={{
-                padding: '6px 14px',
-                borderRadius: 8,
-                border: '1px solid #d1d5db',
-                background: tab === 'storage' ? '#6d28d9' : '#fff',
-                color: tab === 'storage' ? '#fff' : '#111827',
-                fontWeight: 600,
-                cursor: 'pointer',
-              }}
             >
               Storage &amp; Plan
             </button>
           </nav>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12, color: '#6b7280' }}>
+        <div className="yarn-meta-bar">
           <span>
+            <span
+              className="yarn-status-dot"
+              data-ready={ffmpegCaps?.available ? 'true' : 'false'}
+              aria-hidden="true"
+            />
             {ffmpegCaps
               ? ffmpegCaps.available
                 ? `FFmpeg (${ffmpegCaps.preferredH264Encoder ?? 'none'})`
@@ -189,16 +152,7 @@ export function App() {
             <button
               type="button"
               onClick={() => void api?.openExternalUrl(updateInfo.releaseUrl!)}
-              style={{
-                padding: '4px 10px',
-                borderRadius: 6,
-                border: 'none',
-                background: '#166534',
-                color: '#fff',
-                fontWeight: 600,
-                cursor: 'pointer',
-                fontSize: 12,
-              }}
+              className="yarn-chip-btn yarn-chip-btn-accent"
             >
               Update v{updateInfo.latestVersion}
             </button>
@@ -215,15 +169,7 @@ export function App() {
                   setCheckingUpdates(false);
                 }
               }}
-              style={{
-                padding: '4px 8px',
-                borderRadius: 6,
-                border: '1px solid #e5e7eb',
-                background: '#fff',
-                color: '#4b5563',
-                cursor: 'pointer',
-                fontSize: 12,
-              }}
+              className="yarn-chip-btn"
               title="Check GitHub Releases for newer desktop versions"
             >
               {checkingUpdates
@@ -236,15 +182,7 @@ export function App() {
           <button
             type="button"
             onClick={() => setShowSettings((prev) => !prev)}
-            style={{
-              padding: '4px 10px',
-              borderRadius: 6,
-              border: '1px solid #d1d5db',
-              background: '#fff',
-              color: '#111827',
-              cursor: 'pointer',
-              fontSize: 12,
-            }}
+            className="yarn-chip-btn"
           >
             API
           </button>
@@ -253,12 +191,9 @@ export function App() {
 
       {showSettings && (
         <section
+          className="yarn-panel"
           style={{
-            border: '1px solid #e5e7eb',
-            borderRadius: 10,
-            padding: 14,
             marginBottom: 18,
-            background: '#f9fafb',
             display: 'flex',
             gap: 10,
             alignItems: 'center',
@@ -270,12 +205,14 @@ export function App() {
           </label>
           <input
             id="api-base-url"
+            className="yarn-input"
             value={draftApiUrl}
             onChange={(e) => setDraftApiUrl(e.target.value)}
-            style={{ flex: 1, padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db' }}
+            style={{ flex: 1 }}
           />
           <button
             type="button"
+            className="yarn-primary-btn"
             onClick={async () => {
               if (!api) return;
               const updated = await api.updateSettings({ apiBaseUrl: draftApiUrl });
@@ -283,14 +220,6 @@ export function App() {
               setDraftApiUrl(updated.apiBaseUrl);
               setShowSettings(false);
               await refreshStorageStatus();
-            }}
-            style={{
-              padding: '6px 12px',
-              borderRadius: 6,
-              border: 'none',
-              background: '#111827',
-              color: '#fff',
-              cursor: 'pointer',
             }}
           >
             Save ({settings.apiBaseUrl !== draftApiUrl ? '*' : 'OK'})

@@ -6,7 +6,7 @@ import type {
   LocalRecording,
   ProjectEdl,
   RecoverableSession,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 import { concatenateSegmentsToMasterMp4, extractThumbnailJpg } from './ffmpeg.js';
 import type { LibraryDatabase } from './libraryDb.js';
 

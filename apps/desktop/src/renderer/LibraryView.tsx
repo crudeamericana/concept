@@ -7,7 +7,7 @@ import {
   type RecoverableSession,
   type ShareProgressEvent,
   type StorageTier,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 
 interface LibraryViewProps {
   recordings: LocalRecording[];
@@ -52,24 +52,24 @@ function badgeColors(kind: ReturnType<typeof computeLibraryStatusBadge>['kind'])
 } {
   switch (kind) {
     case 'paid':
-      return { bg: '#ede9fe', fg: '#5b21b6' };
+      return { bg: 'var(--accent-soft)', fg: 'var(--accent)' };
     case 'byo':
-      return { bg: '#dcfce7', fg: '#166534' };
+      return { bg: 'var(--success-soft)', fg: 'var(--success)' };
     case 'free_hosted':
-      return { bg: '#dbeafe', fg: '#1d4ed8' };
+      return { bg: 'var(--bg-chrome)', fg: 'var(--ink)' };
     case 'expiring_soon':
-      return { bg: '#fef3c7', fg: '#92400e' };
+      return { bg: 'var(--accent-soft)', fg: 'var(--accent)' };
     case 'expired':
-      return { bg: '#fee2e2', fg: '#991b1b' };
+      return { bg: 'var(--danger-soft)', fg: 'var(--danger)' };
     case 'uploading':
-      return { bg: '#e0f2fe', fg: '#0369a1' };
+      return { bg: 'var(--bg-subtle)', fg: 'var(--ink-secondary)' };
     default:
-      return { bg: '#f3f4f6', fg: '#374151' };
+      return { bg: 'var(--bg-subtle)', fg: 'var(--ink-secondary)' };
   }
 }
 
 export function LibraryView(props: LibraryViewProps) {
-  const api = window.freeloom;
+  const api = window.yarn;
   const selected = props.recordings.find((r) => r.id === props.selectedId) ?? null;
   const [editingTitleId, setEditingTitleId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
@@ -162,7 +162,7 @@ export function LibraryView(props: LibraryViewProps) {
           <div
             onClick={(e) => e.stopPropagation()}
             style={{
-              background: '#fff',
+              background: 'var(--bg-surface)',
               borderRadius: 14,
               padding: 24,
               width: 380,
@@ -177,10 +177,10 @@ export function LibraryView(props: LibraryViewProps) {
             <h3 style={{ margin: 0, fontSize: 17, textAlign: 'center' }}>{qrModal.title}</h3>
             <div
               style={{
-                border: '1px solid #e5e7eb',
+                border: '1px solid var(--border)',
                 borderRadius: 12,
                 padding: 10,
-                background: '#fff',
+                background: 'var(--bg-surface)',
               }}
               dangerouslySetInnerHTML={{ __html: qrModal.qrSvg }}
             />
@@ -192,7 +192,7 @@ export function LibraryView(props: LibraryViewProps) {
                   flex: 1,
                   padding: '8px 10px',
                   borderRadius: 8,
-                  border: '1px solid #d1d5db',
+                  border: '1px solid var(--border-strong)',
                   fontSize: 13,
                 }}
               />
@@ -207,8 +207,8 @@ export function LibraryView(props: LibraryViewProps) {
                   padding: '8px 12px',
                   borderRadius: 8,
                   border: 'none',
-                  background: '#111827',
-                  color: '#fff',
+                  background: 'var(--ink)',
+                  color: 'var(--bg-surface)',
                   fontWeight: 600,
                   cursor: 'pointer',
                   fontSize: 13,
@@ -225,8 +225,8 @@ export function LibraryView(props: LibraryViewProps) {
                   flex: 1,
                   padding: '8px 12px',
                   borderRadius: 8,
-                  border: '1px solid #d1d5db',
-                  background: '#fff',
+                  border: '1px solid var(--border-strong)',
+                  background: 'var(--bg-surface)',
                   cursor: 'pointer',
                   fontSize: 13,
                 }}
@@ -240,7 +240,7 @@ export function LibraryView(props: LibraryViewProps) {
                   padding: '8px 14px',
                   borderRadius: 8,
                   border: 'none',
-                  background: '#f3f4f6',
+                  background: 'var(--bg-chrome)',
                   cursor: 'pointer',
                   fontSize: 13,
                 }}
@@ -292,8 +292,8 @@ export function LibraryView(props: LibraryViewProps) {
                       }
                     }}
                     style={{
-                      background: '#2563eb',
-                      color: '#fff',
+                      background: 'var(--accent-solid)',
+                      color: '#1C1C1E',
                       border: 'none',
                       borderRadius: 6,
                       padding: '5px 10px',
@@ -307,9 +307,9 @@ export function LibraryView(props: LibraryViewProps) {
                     disabled={busyId === item.sessionId}
                     onClick={() => void props.onDiscardRecoverable(item.sessionId)}
                     style={{
-                      background: '#fff',
-                      color: '#6b7280',
-                      border: '1px solid #d1d5db',
+                      background: 'var(--bg-surface)',
+                      color: 'var(--ink-muted)',
+                      border: '1px solid var(--border-strong)',
                       borderRadius: 6,
                       padding: '5px 10px',
                       cursor: 'pointer',
@@ -327,10 +327,10 @@ export function LibraryView(props: LibraryViewProps) {
       {selected && (
         <section
           style={{
-            border: '1px solid #e5e7eb',
+            border: '1px solid var(--border)',
             borderRadius: 12,
             padding: 16,
-            background: '#fafafa',
+            background: 'var(--bg-subtle)',
           }}
         >
           <div
@@ -344,7 +344,7 @@ export function LibraryView(props: LibraryViewProps) {
           >
             <div>
               <h2 style={{ margin: 0, fontSize: 18 }}>{selected.title}</h2>
-              <div style={{ fontSize: 12, color: '#6b7280', marginTop: 2 }}>
+              <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
                 {selected.width}×{selected.height} · {formatDuration(selected.durationMs)} ·{' '}
                 {formatBytes(selected.sizeBytes)} · Local copy preserved
               </div>
@@ -355,7 +355,7 @@ export function LibraryView(props: LibraryViewProps) {
                   <button
                     type="button"
                     onClick={() => void openExistingShareModal(selected)}
-                    style={{ padding: '6px 12px', borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
+                    style={{ padding: '6px 12px', borderRadius: 6, border: 'none', background: 'var(--accent-solid)', color: '#1C1C1E', fontWeight: 600, cursor: 'pointer' }}
                   >
                     Copy Link / QR
                   </button>
@@ -365,7 +365,7 @@ export function LibraryView(props: LibraryViewProps) {
                       disabled={busyId === selected.id}
                       onClick={() => void handleShareClick(selected, 'byo')}
                       title="Upload to your BYO bucket while preserving this exact short URL"
-                      style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #bbf7d0', background: '#f0fdf4', color: '#166534', fontWeight: 600, cursor: 'pointer' }}
+                      style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #bbf7d0', background: '#f0fdf4', color: 'var(--success)', fontWeight: 600, cursor: 'pointer' }}
                     >
                       Move to BYO
                     </button>
@@ -376,7 +376,7 @@ export function LibraryView(props: LibraryViewProps) {
                       disabled={busyId === selected.id}
                       onClick={() => void handleShareClick(selected, 'paid')}
                       title="Upgrade to permanent 2K hosting while preserving this exact short URL"
-                      style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #ddd6fe', background: '#faf5ff', color: '#5b21b6', fontWeight: 600, cursor: 'pointer' }}
+                      style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--accent-border)', background: 'var(--accent-soft)', color: 'var(--accent)', fontWeight: 600, cursor: 'pointer' }}
                     >
                       Move to Paid 2K
                     </button>
@@ -384,7 +384,7 @@ export function LibraryView(props: LibraryViewProps) {
                   <button
                     type="button"
                     onClick={() => void props.onUnpublish(selected.id)}
-                    style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #fecaca', background: '#fff', color: '#b91c1c', cursor: 'pointer' }}
+                    style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #fecaca', background: 'var(--bg-surface)', color: '#b91c1c', cursor: 'pointer' }}
                   >
                     Unpublish
                   </button>
@@ -394,7 +394,7 @@ export function LibraryView(props: LibraryViewProps) {
                   type="button"
                   disabled={busyId === selected.id}
                   onClick={() => void handleShareClick(selected, defaultTier)}
-                  style={{ padding: '6px 12px', borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
+                  style={{ padding: '6px 12px', borderRadius: 6, border: 'none', background: 'var(--accent-solid)', color: '#1C1C1E', fontWeight: 600, cursor: 'pointer' }}
                 >
                   {busyId === selected.id ? 'Sharing…' : `Share (${defaultTier.toUpperCase()})`}
                 </button>
@@ -402,21 +402,21 @@ export function LibraryView(props: LibraryViewProps) {
               <button
                 type="button"
                 onClick={() => props.onEdit(selected.id)}
-                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', fontWeight: 600, cursor: 'pointer' }}
+                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', fontWeight: 600, cursor: 'pointer' }}
               >
                 Edit
               </button>
               <button
                 type="button"
                 onClick={() => void props.onReveal(selected.id)}
-                style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
+                style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer' }}
               >
                 Reveal
               </button>
               <button
                 type="button"
                 onClick={() => props.onSelect(null)}
-                style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
+                style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer' }}
               >
                 Close
               </button>
@@ -436,13 +436,13 @@ export function LibraryView(props: LibraryViewProps) {
           )}
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 }}>
-            <div style={{ fontSize: 13, color: '#4b5563' }}>
+            <div style={{ fontSize: 13, color: 'var(--ink-secondary)' }}>
               {selected.share?.status === 'active'
                 ? `Shared link: ${selected.share.shareUrl}`
                 : 'Stored locally. Share anytime as Free (45d), BYO (Permanent 4K), or Paid ($10/mo 2K).'}
             </div>
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-              <span style={{ fontSize: 12, color: '#6b7280' }}>Speed:</span>
+              <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>Speed:</span>
               {PLAYBACK_SPEEDS.map((s) => (
                 <button
                   key={s}
@@ -451,9 +451,9 @@ export function LibraryView(props: LibraryViewProps) {
                   style={{
                     padding: '4px 8px',
                     borderRadius: 6,
-                    border: '1px solid #d1d5db',
-                    background: speed === s ? '#111827' : '#fff',
-                    color: speed === s ? '#fff' : '#111827',
+                    border: '1px solid var(--border-strong)',
+                    background: speed === s ? 'var(--ink)' : 'var(--bg-surface)',
+                    color: speed === s ? 'var(--bg-surface)' : 'var(--ink)',
                     cursor: 'pointer',
                     fontSize: 12,
                   }}
@@ -478,7 +478,7 @@ export function LibraryView(props: LibraryViewProps) {
             maxWidth: 340,
             padding: '8px 12px',
             borderRadius: 8,
-            border: '1px solid #d1d5db',
+            border: '1px solid var(--border-strong)',
             fontSize: 14,
           }}
         />
@@ -488,7 +488,7 @@ export function LibraryView(props: LibraryViewProps) {
             <select
               value={defaultTier}
               onChange={(e) => setDefaultTier(e.target.value as StorageTier)}
-              style={{ padding: '6px 8px', borderRadius: 8, border: '1px solid #d1d5db', fontSize: 13 }}
+              style={{ padding: '6px 8px', borderRadius: 8, border: '1px solid var(--border-strong)', fontSize: 13 }}
             >
               <option value="free">Free (45d · 1080p)</option>
               <option value="byo">
@@ -505,8 +505,8 @@ export function LibraryView(props: LibraryViewProps) {
             style={{
               padding: '7px 10px',
               borderRadius: 8,
-              border: '1px solid #d1d5db',
-              background: '#fff',
+              border: '1px solid var(--border-strong)',
+              background: 'var(--bg-surface)',
               fontSize: 12,
               cursor: 'pointer',
             }}
@@ -538,7 +538,7 @@ export function LibraryView(props: LibraryViewProps) {
             padding: '48px 24px',
             border: '1px dashed #d1d5db',
             borderRadius: 12,
-            color: '#6b7280',
+            color: 'var(--ink-muted)',
           }}
         >
           <p style={{ margin: '0 0 12px', fontSize: 15 }}>
@@ -552,8 +552,8 @@ export function LibraryView(props: LibraryViewProps) {
                 padding: '8px 16px',
                 borderRadius: 8,
                 border: 'none',
-                background: '#111827',
-                color: '#fff',
+                background: 'var(--ink)',
+                color: 'var(--bg-surface)',
                 cursor: 'pointer',
               }}
             >
@@ -580,10 +580,10 @@ export function LibraryView(props: LibraryViewProps) {
               <article
                 key={rec.id}
                 style={{
-                  border: selected?.id === rec.id ? '2px solid #2563eb' : '1px solid #e5e7eb',
+                  border: selected?.id === rec.id ? '2px solid var(--accent-solid)' : '1px solid var(--border)',
                   borderRadius: 10,
                   overflow: 'hidden',
-                  background: '#fff',
+                  background: 'var(--bg-surface)',
                   display: 'flex',
                   flexDirection: 'column',
                 }}
@@ -593,7 +593,7 @@ export function LibraryView(props: LibraryViewProps) {
                   style={{
                     position: 'relative',
                     aspectRatio: '16 / 9',
-                    background: '#111827',
+                    background: 'var(--ink)',
                     cursor: 'pointer',
                   }}
                 >
@@ -646,7 +646,7 @@ export function LibraryView(props: LibraryViewProps) {
                         if (e.key === 'Enter') void commitRename(rec.id);
                         if (e.key === 'Escape') setEditingTitleId(null);
                       }}
-                      style={{ fontSize: 14, padding: '4px 6px', borderRadius: 4, border: '1px solid #2563eb' }}
+                      style={{ fontSize: 14, padding: '4px 6px', borderRadius: 4, border: '1px solid var(--accent-solid)' }}
                     />
                   ) : (
                     <div
@@ -680,7 +680,7 @@ export function LibraryView(props: LibraryViewProps) {
                     >
                       {badge.label}
                     </span>
-                    <span style={{ color: '#6b7280' }}>{formatBytes(rec.sizeBytes)}</span>
+                    <span style={{ color: 'var(--ink-muted)' }}>{formatBytes(rec.sizeBytes)}</span>
                   </div>
 
                   {isSharing && (
@@ -697,7 +697,7 @@ export function LibraryView(props: LibraryViewProps) {
                       <button
                         type="button"
                         onClick={() => void openExistingShareModal(rec)}
-                        style={{ flex: 1, padding: '5px 8px', fontSize: 12, borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
+                        style={{ flex: 1, padding: '5px 8px', fontSize: 12, borderRadius: 6, border: 'none', background: 'var(--accent-solid)', color: '#1C1C1E', fontWeight: 600, cursor: 'pointer' }}
                       >
                         Link / QR
                       </button>
@@ -706,7 +706,7 @@ export function LibraryView(props: LibraryViewProps) {
                         type="button"
                         disabled={busyId === rec.id}
                         onClick={() => void handleShareClick(rec)}
-                        style={{ flex: 1, padding: '5px 8px', fontSize: 12, borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
+                        style={{ flex: 1, padding: '5px 8px', fontSize: 12, borderRadius: 6, border: 'none', background: 'var(--accent-solid)', color: '#1C1C1E', fontWeight: 600, cursor: 'pointer' }}
                       >
                         {badge.kind === 'expired' ? 'Restore Link' : 'Share'}
                       </button>
@@ -715,7 +715,7 @@ export function LibraryView(props: LibraryViewProps) {
                     <button
                       type="button"
                       onClick={() => props.onEdit(rec.id)}
-                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', fontWeight: 600, cursor: 'pointer' }}
+                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', fontWeight: 600, cursor: 'pointer' }}
                     >
                       Edit
                     </button>
@@ -725,21 +725,21 @@ export function LibraryView(props: LibraryViewProps) {
                         setEditingTitleId(rec.id);
                         setDraftTitle(rec.title);
                       }}
-                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
+                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer' }}
                     >
                       Rename
                     </button>
                     <button
                       type="button"
                       onClick={() => void props.onReveal(rec.id)}
-                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
+                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer' }}
                     >
                       Folder
                     </button>
                     <button
                       type="button"
                       onClick={() => void props.onDelete(rec.id)}
-                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid #fecaca', background: '#fff', color: '#dc2626', cursor: 'pointer' }}
+                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid #fecaca', background: 'var(--bg-surface)', color: '#dc2626', cursor: 'pointer' }}
                     >
                       Delete
                     </button>

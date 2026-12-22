@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -27,7 +28,7 @@ jobs:
           version: 12.21.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: setup-node@v4
         with:
           node-version: 22
           cache: pnpm
@@ -36,25 +37,57 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build & Typecheck shared + desktop
-        run: pnpm --filter @freeloom/shared build && pnpm --filter @freeloom/desktop typecheck
+        run: pnpm --filter @yarn/shared build && pnpm --filter @yarn/desktop typecheck
 
-      - name: Package & Sign macOS Installer
+      - name: Bundle macOS FFmpeg sidecars (arm64 + x64)
         if: matrix.os == 'macos-14'
         working-directory: apps/desktop
-        run: pnpm package:mac -- --publish onTagOrDraft
+        run: node scripts/fetch-ffmpeg.mjs darwin-arm64 darwin-x64
+
+      - name: Bundle Windows LGPL FFmpeg sidecar (x64)
+        if: matrix.os == 'windows-latest'
+        working-directory: apps/desktop
+        run: node scripts/fetch-ffmpeg.mjs win32-x64
+
+      - name: Package macOS Installer (.dmg + .zip)
+        if: matrix.os == 'macos-14'
+        working-directory: apps/desktop
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          pnpm build
+          if [[ -n "$MAC_CSC_LINK" && -n "$APPLE_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
+            echo "Building signed & notarized macOS release..."
+            CSC_LINK="$MAC_CSC_LINK" CSC_KEY_PASSWORD="$MAC_CSC_KEY_PASSWORD" \
+              pnpm exec electron-builder --mac --config electron-builder.yml --config.mac.notarize=true --publish onTagOrDraft
+          else
+            echo "No Apple Developer signing secrets found — building unsigned macOS release..."
+            CSC_IDENTITY_AUTO_DISCOVERY=false \
+              pnpm exec electron-builder --mac --config electron-builder.yml --config.mac.identity=null --config.mac.hardenedRuntime=false --config.mac.notarize=false --publish onTagOrDraft
+          fi
 
-      - name: Package & Sign Windows Installer
+      - name: Package Windows Installer (.exe)
         if: matrix.os == 'windows-latest'
         working-directory: apps/desktop
-        run: pnpm package:win -- --publish onTagOrDraft
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          pnpm build
+          if [[ -n "$WIN_CSC_LINK" ]]; then
+            echo "Building Authenticode-signed Windows release..."
+            CSC_LINK="$WIN_CSC_LINK" CSC_KEY_PASSWORD="$WIN_CSC_KEY_PASSWORD" \
+              pnpm exec electron-builder --win --config electron-builder.yml --publish onTagOrDraft
+          else
+            echo "No Windows signing secrets found — building unsigned Windows release..."
+            CSC_IDENTITY_AUTO_DISCOVERY=false \
+              pnpm exec electron-builder --win --config electron-builder.yml --publish onTagOrDraft
+          fi

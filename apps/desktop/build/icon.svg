@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <clipPath id="ball-clip">
+      <circle cx="486" cy="496" r="244" />
+    </clipPath>
+    <filter id="tile-shadow" x="-5%" y="-5%" width="110%" height="114%">
+      <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#1C1C1E" flood-opacity="0.06" />
+    </filter>
+  </defs>
+
+  <!-- Warm Apple Notes paper squircle -->
+  <rect x="76" y="76" width="872" height="872" rx="196" ry="196" fill="#FAF8F2" stroke="#E4DFD3" stroke-width="8" filter="url(#tile-shadow)" />
+
+  <!-- Minimal clipped diagonal-wound ball of yarn -->
+  <g clip-path="url(#ball-clip)" fill="none" stroke-linecap="round">
+    <circle cx="486" cy="496" r="244" fill="#F6F2E8" />
+    <!-- Under-wrap diagonal group (upper-left to lower-right) -->
+    <path d="M235 450 C340 310, 520 265, 725 320" stroke="#1C1C1E" stroke-width="26" />
+    <path d="M245 565 C355 415, 540 375, 745 430" stroke="#1C1C1E" stroke-width="26" />
+    <path d="M275 680 C385 530, 565 490, 760 545" stroke="#1C1C1E" stroke-width="26" />
+
+    <!-- Over-wrap diagonal group (crossing obliquely, creating authentic yarn skein) -->
+    <path d="M295 255 C390 420, 405 600, 355 755" stroke="#FAF8F2" stroke-width="46" />
+    <path d="M295 255 C390 420, 405 600, 355 755" stroke="#1C1C1E" stroke-width="26" />
+
+    <path d="M415 230 C510 395, 525 585, 470 760" stroke="#FAF8F2" stroke-width="46" />
+    <path d="M415 230 C510 395, 525 585, 470 760" stroke="#1C1C1E" stroke-width="26" />
+
+    <!-- Warm amber accent top strand unwinding seamlessly into the tail -->
+    <path d="M545 240 C625 385, 645 530, 610 710" stroke="#FAF8F2" stroke-width="46" />
+    <path d="M545 240 C625 385, 645 530, 610 710" stroke="#C88A16" stroke-width="26" />
+  </g>
+
+  <!-- Crisp outer rim -->
+  <circle cx="486" cy="496" r="244" fill="none" stroke="#1C1C1E" stroke-width="28" />
+
+  <!-- Single graceful tangential loose thread curling away -->
+  <path
+    d="M652 678 C695 724, 738 740, 774 714 C806 691, 822 652, 800 622"
+    fill="none"
+    stroke="#C88A16"
+    stroke-width="26"
+    stroke-linecap="round"
+  />
+</svg>

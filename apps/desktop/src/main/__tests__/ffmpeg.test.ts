@@ -81,7 +81,7 @@ describe('Spike C: FFmpeg encoder selection & faststart verification', () => {
       return;
     }
 
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'freeloom-spike-c-'));
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'yarn-spike-c-'));
     try {
       const inputPath = path.join(tmpDir, 'synthetic.mkv');
       const outputPath = path.join(tmpDir, 'export.mp4');

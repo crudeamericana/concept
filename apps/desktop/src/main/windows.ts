@@ -5,7 +5,7 @@ import type {
   CaptureRegion,
   HudAction,
   RecorderHudState,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 
 export interface WindowRegistry {
   main: BrowserWindow | null;
@@ -66,7 +66,7 @@ export class DesktopWindowManager {
       height: 780,
       minWidth: 880,
       minHeight: 620,
-      title: 'Free Loom Desktop',
+      title: 'Yarn',
       webPreferences: {
         preload: this.preloadPath,
         contextIsolation: true,

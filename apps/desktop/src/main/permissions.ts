@@ -1,5 +1,5 @@
 import { shell, systemPreferences } from 'electron';
-import type { MediaPermissionsStatus, PermissionState } from '@freeloom/shared';
+import type { MediaPermissionsStatus, PermissionState } from '@yarn/shared';
 
 export type MediaPermissionKind = 'screen' | 'camera' | 'microphone';
 

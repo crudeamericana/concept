@@ -13,7 +13,7 @@ import {
   type ProjectEdl,
   type SpikeExportResult,
   type Transcript,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 
 interface EditorViewProps {
   recording: LocalRecording;
@@ -39,7 +39,7 @@ export function EditorView({
   onSaved,
   onShareAfterSave,
 }: EditorViewProps) {
-  const api = window.freeloom;
+  const api = window.yarn;
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
 
@@ -320,8 +320,8 @@ export function EditorView({
             style={{
               padding: '6px 12px',
               borderRadius: 8,
-              border: '1px solid #d1d5db',
-              background: '#fff',
+              border: '1px solid var(--border-strong)',
+              background: 'var(--bg-surface)',
               cursor: 'pointer',
             }}
           >
@@ -329,7 +329,7 @@ export function EditorView({
           </button>
           <div>
             <h2 style={{ margin: 0, fontSize: 18 }}>{recording.title}</h2>
-            <div style={{ fontSize: 12, color: '#6b7280' }}>
+            <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
               Original: {formatMs(durationMs)} → Edited: <strong>{formatMs(editedDurationMs)}</strong>{' '}
               ({edl.keepSegments.length} segment{edl.keepSegments.length === 1 ? '' : 's'} · {edl.speed}x
               {edl.audioCleanup ? ' · Audio Cleanup On' : ''})
@@ -342,7 +342,7 @@ export function EditorView({
             type="button"
             disabled={past.length === 0}
             onClick={undo}
-            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: past.length ? 'pointer' : 'not-allowed' }}
+            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: past.length ? 'pointer' : 'not-allowed' }}
           >
             Undo
           </button>
@@ -350,7 +350,7 @@ export function EditorView({
             type="button"
             disabled={future.length === 0}
             onClick={redo}
-            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: future.length ? 'pointer' : 'not-allowed' }}
+            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: future.length ? 'pointer' : 'not-allowed' }}
           >
             Redo
           </button>
@@ -364,7 +364,7 @@ export function EditorView({
                 keepSegments: [{ startMs: 0, endMs: durationMs }],
               })
             }
-            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
+            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer' }}
           >
             Reset
           </button>
@@ -375,7 +375,7 @@ export function EditorView({
             style={{
               padding: '6px 12px',
               borderRadius: 6,
-              border: '1px solid #d1d5db',
+              border: '1px solid var(--border-strong)',
               background: dirty ? '#111827' : '#f3f4f6',
               color: dirty ? '#fff' : '#9ca3af',
               fontWeight: 600,
@@ -407,7 +407,7 @@ export function EditorView({
       )}
 
       {/* Waveform Timeline */}
-      <section style={{ border: '1px solid #e5e7eb', borderRadius: 12, padding: 14, background: '#fafafa' }}>
+      <section style={{ border: '1px solid var(--border)', borderRadius: 12, padding: 14, background: 'var(--bg-subtle)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, fontSize: 13 }}>
           <strong>Playhead: {formatMs(currentMs)}</strong>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -419,7 +419,7 @@ export function EditorView({
                   keepSegments: trimEdlBounds(edl.keepSegments, currentMs, outerEndMs),
                 })
               }
-              style={{ padding: '5px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer', fontSize: 12 }}
+              style={{ padding: '5px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer', fontSize: 12 }}
             >
               Trim Start Here
             </button>
@@ -431,7 +431,7 @@ export function EditorView({
                   keepSegments: trimEdlBounds(edl.keepSegments, outerStartMs, currentMs),
                 })
               }
-              style={{ padding: '5px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer', fontSize: 12 }}
+              style={{ padding: '5px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer', fontSize: 12 }}
             >
               Trim End Here
             </button>
@@ -443,7 +443,7 @@ export function EditorView({
                   commitEdlChange({ ...edl, keepSegments: nextSegs });
                 }
               }}
-              style={{ padding: '5px 10px', borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', fontWeight: 600, cursor: 'pointer', fontSize: 12 }}
+              style={{ padding: '5px 10px', borderRadius: 6, border: 'none', background: 'var(--accent-solid)', color: '#1C1C1E', fontWeight: 600, cursor: 'pointer', fontSize: 12 }}
             >
               Split at Playhead
             </button>
@@ -459,7 +459,7 @@ export function EditorView({
                 padding: '5px 10px',
                 borderRadius: 6,
                 border: '1px solid #fecaca',
-                background: '#fff',
+                background: 'var(--bg-surface)',
                 color: edl.keepSegments.length <= 1 ? '#9ca3af' : '#dc2626',
                 cursor: edl.keepSegments.length <= 1 ? 'not-allowed' : 'pointer',
                 fontSize: 12,
@@ -477,9 +477,9 @@ export function EditorView({
           style={{
             position: 'relative',
             height: 72,
-            background: '#f3f4f6',
+            background: 'var(--bg-chrome)',
             borderRadius: 8,
-            border: '1px solid #d1d5db',
+            border: '1px solid var(--border-strong)',
             display: 'flex',
             alignItems: 'center',
             gap: 1,
@@ -498,7 +498,7 @@ export function EditorView({
                   flex: 1,
                   height: `${hPct}%`,
                   borderRadius: 2,
-                  background: kept ? '#3b82f6' : '#cbd5e1',
+                  background: kept ? 'var(--accent-solid)' : 'var(--border-strong)',
                   opacity: kept ? 0.9 : 0.45,
                 }}
               />
@@ -571,8 +571,8 @@ export function EditorView({
               style={{
                 padding: '4px 10px',
                 borderRadius: 999,
-                border: selectedSegIndex === idx ? '2px solid #2563eb' : '1px solid #d1d5db',
-                background: selectedSegIndex === idx ? '#eff6ff' : '#fff',
+                border: selectedSegIndex === idx ? '2px solid var(--accent-solid)' : '1px solid var(--border-strong)',
+                background: selectedSegIndex === idx ? 'var(--accent-soft)' : 'var(--bg-surface)',
                 fontSize: 12,
                 cursor: 'pointer',
               }}
@@ -584,7 +584,7 @@ export function EditorView({
       </section>
 
       {/* Phase 4: On-Device AI Tools & Edit-by-Transcript */}
-      <section style={{ border: '1px solid #e5e7eb', borderRadius: 12, padding: 14, background: '#fff' }}>
+      <section style={{ border: '1px solid var(--border)', borderRadius: 12, padding: 14, background: 'var(--bg-surface)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <strong style={{ fontSize: 14 }}>On-Device AI &amp; Edit-by-Transcript</strong>
@@ -607,8 +607,8 @@ export function EditorView({
                 padding: '5px 12px',
                 borderRadius: 6,
                 border: 'none',
-                background: '#111827',
-                color: '#fff',
+                background: 'var(--ink)',
+                color: 'var(--bg-surface)',
                 fontSize: 12,
                 fontWeight: 600,
                 cursor: 'pointer',
@@ -625,8 +625,8 @@ export function EditorView({
                 style={{
                   padding: '5px 10px',
                   borderRadius: 6,
-                  border: '1px solid #d1d5db',
-                  background: '#fff',
+                  border: '1px solid var(--border-strong)',
+                  background: 'var(--bg-surface)',
                   fontSize: 12,
                   cursor: 'pointer',
                 }}
@@ -641,8 +641,8 @@ export function EditorView({
               style={{
                 padding: '5px 10px',
                 borderRadius: 6,
-                border: '1px solid #d1d5db',
-                background: '#fff',
+                border: '1px solid var(--border-strong)',
+                background: 'var(--bg-surface)',
                 fontSize: 12,
                 cursor: 'pointer',
               }}
@@ -653,7 +653,7 @@ export function EditorView({
         </div>
 
         {!transcript ? (
-          <p style={{ margin: 0, fontSize: 13, color: '#6b7280' }}>
+          <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-muted)' }}>
             Generate a local transcript (using open-weight <code>whisper.cpp</code>) to unlock
             edit-by-transcript, one-click filler/pause removal, auto-titling, and synced viewer
             captions.
@@ -707,7 +707,7 @@ export function EditorView({
                 </button>
               )}
 
-              <span style={{ color: '#6b7280' }}>
+              <span style={{ color: 'var(--ink-muted)' }}>
                 Click to select/seek · Shift+Click to select a phrase to cut
               </span>
             </div>
@@ -719,8 +719,8 @@ export function EditorView({
                 lineHeight: 1.9,
                 padding: 10,
                 borderRadius: 8,
-                background: '#f9fafb',
-                border: '1px solid #e5e7eb',
+                background: 'var(--bg-subtle)',
+                border: '1px solid var(--border)',
                 fontSize: 13,
               }}
             >
@@ -755,7 +755,7 @@ export function EditorView({
                       setLastClickedWordIdx(idx);
                     }}
                     style={{
-                      border: isSelected ? '1px solid #2563eb' : '1px solid transparent',
+                      border: isSelected ? '1px solid var(--accent-solid)' : '1px solid transparent',
                       background: isSelected
                         ? '#dbeafe'
                         : isPlaying
@@ -789,7 +789,7 @@ export function EditorView({
           alignItems: 'center',
           flexWrap: 'wrap',
           gap: 12,
-          border: '1px solid #e5e7eb',
+          border: '1px solid var(--border)',
           borderRadius: 12,
           padding: 14,
         }}
@@ -804,9 +804,9 @@ export function EditorView({
               style={{
                 padding: '5px 10px',
                 borderRadius: 6,
-                border: '1px solid #d1d5db',
-                background: edl.speed === s ? '#111827' : '#fff',
-                color: edl.speed === s ? '#fff' : '#111827',
+                border: '1px solid var(--border-strong)',
+                background: edl.speed === s ? 'var(--ink)' : 'var(--bg-surface)',
+                color: edl.speed === s ? 'var(--bg-surface)' : 'var(--ink)',
                 fontWeight: edl.speed === s ? 600 : 400,
                 cursor: 'pointer',
                 fontSize: 13,
@@ -825,8 +825,8 @@ export function EditorView({
             style={{
               padding: '8px 14px',
               borderRadius: 8,
-              border: '1px solid #d1d5db',
-              background: '#fff',
+              border: '1px solid var(--border-strong)',
+              background: 'var(--bg-surface)',
               fontWeight: 600,
               cursor: 'pointer',
             }}
@@ -841,8 +841,8 @@ export function EditorView({
               padding: '8px 16px',
               borderRadius: 8,
               border: 'none',
-              background: '#2563eb',
-              color: '#fff',
+              background: 'var(--accent-solid)',
+              color: '#1C1C1E',
               fontWeight: 600,
               cursor: 'pointer',
             }}
@@ -852,7 +852,7 @@ export function EditorView({
         </div>
       </section>
 
-      <div style={{ fontSize: 13, color: '#4b5563' }}>
+      <div style={{ fontSize: 13, color: 'var(--ink-secondary)' }}>
         {statusMessage}
         {lastExport && (
           <span style={{ marginLeft: 8 }}>

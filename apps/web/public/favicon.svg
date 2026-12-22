@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-linecap="round">
+  <defs>
+    <clipPath id="fav-ball">
+      <circle cx="11" cy="11.5" r="7.5" />
+    </clipPath>
+  </defs>
+  <rect x="0.75" y="0.75" width="22.5" height="22.5" rx="5.5" fill="#FAF8F2" stroke="#E4DFD3" stroke-width="1" />
+  <g clip-path="url(#fav-ball)">
+    <path d="M3 10.2 C6.4 6.0, 12.0 4.6, 18.6 6.2" stroke="#1C1C1E" stroke-width="1.45" />
+    <path d="M3.2 13.8 C6.8 9.2, 12.6 8.0, 19.2 9.6" stroke="#1C1C1E" stroke-width="1.45" />
+    <path d="M4.2 17.4 C7.8 12.8, 13.4 11.6, 19.6 13.2" stroke="#1C1C1E" stroke-width="1.45" />
+    <path d="M5.2 4.1 C8.1 9.1, 8.6 14.5, 7.0 19.4" stroke="#FAF8F2" stroke-width="2.5" />
+    <path d="M5.2 4.1 C8.1 9.1, 8.6 14.5, 7.0 19.4" stroke="#1C1C1E" stroke-width="1.45" />
+    <path d="M9.0 3.3 C11.9 8.4, 12.4 14.2, 10.7 19.6" stroke="#FAF8F2" stroke-width="2.5" />
+    <path d="M9.0 3.3 C11.9 8.4, 12.4 14.2, 10.7 19.6" stroke="#1C1C1E" stroke-width="1.45" />
+    <path d="M13.0 3.6 C15.4 8.2, 16.0 12.7, 14.9 18.2" stroke="#FAF8F2" stroke-width="2.5" />
+    <path d="M13.0 3.6 C15.4 8.2, 16.0 12.7, 14.9 18.2" stroke="#C88A16" stroke-width="1.45" />
+  </g>
+  <circle cx="11" cy="11.5" r="7.5" stroke="#1C1C1E" stroke-width="1.5" />
+  <path d="M16.1 17.1 C17.5 18.6, 18.9 19.0, 20.0 18.2 C20.9 17.5, 21.4 16.3, 20.7 15.4" stroke="#C88A16" stroke-width="1.5" />
+</svg>

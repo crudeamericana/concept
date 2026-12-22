@@ -177,7 +177,7 @@ importers:
 
   apps/api:
     dependencies:
-      '@freeloom/shared':
+      '@yarn/shared':
         specifier: workspace:*
         version: link:../../packages/shared
       hono:
@@ -202,7 +202,7 @@ importers:
 
   apps/desktop:
     dependencies:
-      '@freeloom/shared':
+      '@yarn/shared':
         specifier: workspace:*
         version: link:../../packages/shared
       qrcode:
@@ -248,7 +248,7 @@ importers:
 
   apps/web:
     dependencies:
-      '@freeloom/shared':
+      '@yarn/shared':
         specifier: workspace:*
         version: link:../../packages/shared
       react:

@@ -1,6 +1,6 @@
-# Free Loom Desktop
+# Yarn
 
-A local-first desktop screen + camera recorder for **Windows and macOS** that delivers Loom's everyday workflow — recording, instant link + QR sharing, non-destructive local editing, 100% on-device open AI transcripts/cleanup, and zero-account viewer comments/reactions — **free forever**. The only paid offering is optional **$10/month permanent 2K hosted storage**.
+A local-first desktop screen + camera recorder for **Windows and macOS** that delivers Loom's everyday workflow — recording, instant link + QR sharing, non-destructive local editing, 100% on-device open AI transcripts/cleanup, and zero-account viewer comments/reactions — **free forever**, under the [MIT License](./LICENSE). The only paid offering is optional **$10/month permanent 2K hosted storage**.
 
 ## Storage & Pricing Model
 

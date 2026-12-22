@@ -11,7 +11,7 @@ import {
   type AiRuntimeStatus,
   type Transcript,
   type TranscriptWord,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 import { probeFfmpeg, resolveFfmpegBinary } from './ffmpeg.js';
 
 const execFileAsync = promisify(execFile);
@@ -53,8 +53,8 @@ async function checkBinaryExecutable(binaryPath: string | null): Promise<boolean
 }
 
 export async function probeAiRuntimes(resourcesRoot?: string): Promise<AiRuntimeStatus> {
-  const whisperPath = resolveSidecarBinary('FREELOOM_WHISPER_PATH', ['whisper-cli', 'whisper'], resourcesRoot);
-  const llamaPath = resolveSidecarBinary('FREELOOM_LLAMA_PATH', ['llama-cli', 'llama'], resourcesRoot);
+  const whisperPath = resolveSidecarBinary('YARN_WHISPER_PATH', ['whisper-cli', 'whisper'], resourcesRoot);
+  const llamaPath = resolveSidecarBinary('YARN_LLAMA_PATH', ['llama-cli', 'llama'], resourcesRoot);
 
   const [whisperOk, llamaOk, ffmpegCaps] = await Promise.all([
     checkBinaryExecutable(whisperPath),
@@ -251,11 +251,11 @@ export async function transcribeWithWhisperCpp(params: {
   const runtimes = await probeAiRuntimes(params.resourcesRoot);
   if (!runtimes.whisperCliAvailable || !runtimes.whisperCliPath) {
     throw new Error(
-      'whisper.cpp CLI (`whisper-cli`) not found. Install whisper.cpp or set FREELOOM_WHISPER_PATH.'
+      'whisper.cpp CLI (`whisper-cli`) not found. Install whisper.cpp or set YARN_WHISPER_PATH.'
     );
   }
 
-  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'freeloom-whisper-'));
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'yarn-whisper-'));
   try {
     const wavPath = path.join(tmpDir, 'audio.wav');
     const outPrefix = path.join(tmpDir, 'out');

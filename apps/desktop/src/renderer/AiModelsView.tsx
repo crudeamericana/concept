@@ -3,7 +3,7 @@ import type {
   AiModelDownloadProgress,
   AiModelStatus,
   AiRuntimeStatus,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 
 function formatMb(bytes: number): string {
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
@@ -11,7 +11,7 @@ function formatMb(bytes: number): string {
 }
 
 export function AiModelsView() {
-  const api = window.freeloom;
+  const api = window.yarn;
   const [models, setModels] = useState<AiModelStatus[]>([]);
   const [runtimes, setRuntimes] = useState<AiRuntimeStatus | null>(null);
   const [progressById, setProgressById] = useState<Record<string, AiModelDownloadProgress>>({});
@@ -65,16 +65,16 @@ export function AiModelsView() {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <section
         style={{
-          background: '#f0fdf4',
-          border: '1px solid #bbf7d0',
+          background: 'var(--success-soft)',
+          border: '1px solid var(--success-border)',
           borderRadius: 12,
           padding: 16,
         }}
       >
-        <h2 style={{ margin: '0 0 6px', fontSize: 17, color: '#166534' }}>
+        <h2 style={{ margin: '0 0 6px', fontSize: 17, color: 'var(--success)' }}>
           On-Device AI Models (100% Free &amp; Open Weights)
         </h2>
-        <p style={{ margin: 0, fontSize: 13, color: '#14532d' }}>
+        <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)' }}>
           All AI features are optional downloads and run completely locally on your machine with
           zero cloud AI fees. Once downloaded, transcription, edit-by-transcript, filler/pause
           removal, audio cleanup, and auto-titling work fully offline.
@@ -140,10 +140,10 @@ export function AiModelsView() {
             <article
               key={m.id}
               style={{
-                border: '1px solid #e5e7eb',
+                border: '1px solid var(--border)',
                 borderRadius: 12,
                 padding: 16,
-                background: '#fff',
+                background: 'var(--bg-surface)',
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 8,
@@ -153,21 +153,21 @@ export function AiModelsView() {
                 <div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <strong style={{ fontSize: 15 }}>{m.name}</strong>
-                    <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 999, background: '#f3f4f6', color: '#374151' }}>
+                    <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 999, background: 'var(--bg-chrome)', color: '#374151' }}>
                       {m.license}
                     </span>
-                    <span style={{ fontSize: 12, color: '#6b7280' }}>
+                    <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
                       {formatMb(m.installedInfo?.sizeBytes ?? m.approxSizeBytes)}
                     </span>
                     {m.installed && (
-                      <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 999, background: '#dcfce7', color: '#166534', fontWeight: 600 }}>
+                      <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 999, background: '#dcfce7', color: 'var(--success)', fontWeight: 600 }}>
                         Installed (Offline Ready)
                       </span>
                     )}
                   </div>
-                  <p style={{ margin: '6px 0 0', fontSize: 13, color: '#4b5563' }}>{m.description}</p>
+                  <p style={{ margin: '6px 0 0', fontSize: 13, color: 'var(--ink-secondary)' }}>{m.description}</p>
                   {m.installedInfo && (
-                    <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4 }}>
+                    <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginTop: 4 }}>
                       SHA-256: <code>{m.installedInfo.sha256.slice(0, 16)}…</code>
                     </div>
                   )}
@@ -182,7 +182,7 @@ export function AiModelsView() {
                         padding: '6px 12px',
                         borderRadius: 8,
                         border: '1px solid #fecaca',
-                        background: '#fff',
+                        background: 'var(--bg-surface)',
                         color: '#dc2626',
                         cursor: 'pointer',
                         fontSize: 13,
@@ -197,8 +197,8 @@ export function AiModelsView() {
                       style={{
                         padding: '6px 12px',
                         borderRadius: 8,
-                        border: '1px solid #d1d5db',
-                        background: '#fff',
+                        border: '1px solid var(--border-strong)',
+                        background: 'var(--bg-surface)',
                         color: '#374151',
                         cursor: 'pointer',
                         fontSize: 13,
@@ -214,8 +214,8 @@ export function AiModelsView() {
                         padding: '6px 14px',
                         borderRadius: 8,
                         border: 'none',
-                        background: '#111827',
-                        color: '#fff',
+                        background: 'var(--ink)',
+                        color: 'var(--bg-surface)',
                         fontWeight: 600,
                         cursor: 'pointer',
                         fontSize: 13,

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { HudAction, RecorderHudState } from '@freeloom/shared';
+import type { HudAction, RecorderHudState } from '@yarn/shared';
 
 function formatElapsed(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -22,13 +22,13 @@ export function HudView() {
     document.body.style.background = 'transparent';
     document.body.style.overflow = 'hidden';
 
-    void window.freeloom?.getHudState().then(setHud);
-    const unsub = window.freeloom?.onHudStateChanged(setHud);
+    void window.yarn?.getHudState().then(setHud);
+    const unsub = window.yarn?.onHudStateChanged(setHud);
     return () => unsub?.();
   }, []);
 
   function trigger(action: HudAction) {
-    void window.freeloom?.sendHudAction(action);
+    void window.yarn?.sendHudAction(action);
   }
 
   const noDragStyle = { WebkitAppRegion: 'no-drag' } as React.CSSProperties;
@@ -116,7 +116,7 @@ export function HudView() {
             type="button"
             onClick={() => trigger('resume')}
             style={{
-              background: '#2563eb',
+              background: '#C88A16',
               color: '#fff',
               border: 'none',
               borderRadius: 6,

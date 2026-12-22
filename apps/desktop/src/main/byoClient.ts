@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import type { ByoConfigInput, ByoConnectionTestResult } from '@freeloom/shared';
+import type { ByoConfigInput, ByoConnectionTestResult } from '@yarn/shared';
 
 type FetchLike = typeof fetch;
 
@@ -166,8 +166,8 @@ export class ByoS3Client {
    * byte-range 206 playback support, and GET CORS headers, then deletes the probe.
    */
   async testConnection(): Promise<ByoConnectionTestResult> {
-    const probeBytes = Buffer.from('freeloom-byo-probe-0123456789abcdef', 'utf8');
-    const probeRelKey = `.freeloom-probe-${randomBytes(6).toString('hex')}.txt`;
+    const probeBytes = Buffer.from('yarn-byo-probe-0123456789abcdef', 'utf8');
+    const probeRelKey = `.yarn-probe-${randomBytes(6).toString('hex')}.txt`;
 
     let objectKey = '';
     let probeUrl = '';
@@ -192,12 +192,12 @@ export class ByoS3Client {
         method: 'GET',
         headers: {
           Range: 'bytes=0-7',
-          Origin: 'https://v.freeloom.example',
+          Origin: 'https://yarn-web-eu6.pages.dev',
         },
       });
       range206Ok = rangeRes.status === 206 || rangeRes.ok;
       const acao = rangeRes.headers.get('access-control-allow-origin');
-      corsOk = acao === '*' || acao === 'https://v.freeloom.example';
+      corsOk = acao === '*' || acao === 'https://yarn-web-eu6.pages.dev';
     } catch (err) {
       return {
         ok: false,

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import type { ByoConfigInput } from '@freeloom/shared';
+import type { ByoConfigInput } from '@yarn/shared';
 import { ByoS3Client } from '../byoClient.js';
 import { DeviceAuthStore } from '../deviceAuth.js';
 import { probeFfmpeg } from '../ffmpeg.js';
@@ -21,12 +21,12 @@ const SAMPLE_BYO_CONFIG: ByoConfigInput = {
   accessKeyId: 'AKIA1234567890TEST',
   secretAccessKey: 'super-secret-r2-key-value-12345',
   publicBaseUrl: 'https://videos.mybrand.example',
-  keyPrefix: 'freeloom',
+  keyPrefix: 'yarn',
 };
 
 describe('BYO S3/R2 client & keychain credential redaction', () => {
   it('stores BYO credentials encrypted locally and never leaks secretAccessKey in public config', async () => {
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'freeloom-byo-auth-'));
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'yarn-byo-auth-'));
     try {
       const store = new DeviceAuthStore(tmpDir);
       expect((await store.getByoPublicConfig()).configured).toBe(false);
@@ -102,10 +102,10 @@ describe('BYO S3/R2 client & keychain credential redaction', () => {
       return;
     }
 
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'freeloom-byo-share-'));
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'yarn-byo-share-'));
     const db = new LibraryDatabase(path.join(tmpRoot, 'library.sqlite'));
     const auth = new DeviceAuthStore(tmpRoot);
-    await auth.updateSettings({ apiBaseUrl: 'https://api.freeloom.test' });
+    await auth.updateSettings({ apiBaseUrl: 'https://api.yarn.test' });
     await auth.saveByoCredentials(SAMPLE_BYO_CONFIG);
 
     try {
@@ -143,8 +143,8 @@ describe('BYO S3/R2 client & keychain credential redaction', () => {
         shareId: 'existing123',
         storageTier: 'free',
         status: 'active',
-        shareUrl: 'https://v.freeloom.test/existing123',
-        mediaUrl: 'https://free-media.freeloom.test/v/existing123/old.mp4',
+        shareUrl: 'https://v.yarn.test/existing123',
+        mediaUrl: 'https://free-media.yarn.test/v/existing123/old.mp4',
         expiresAt: Date.now() + 10 * 86400 * 1000,
         uploadedAt: Date.now() - 86400 * 1000,
       });
@@ -161,14 +161,14 @@ describe('BYO S3/R2 client & keychain credential redaction', () => {
           return new Response(null, { status: 200 });
         }
 
-        if (method === 'POST' && url === 'https://api.freeloom.test/api/v1/videos/register-byo') {
+        if (method === 'POST' && url === 'https://api.yarn.test/api/v1/videos/register-byo') {
           registeredPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
           // Confirm BYO secrets were NEVER transmitted to our backend
           expect(String(init?.body)).not.toContain('super-secret-r2-key');
           return new Response(
             JSON.stringify({
               id: 'existing123',
-              shareUrl: 'https://v.freeloom.test/existing123',
+              shareUrl: 'https://v.yarn.test/existing123',
               status: 'active',
               storageTier: 'byo',
               expiresAt: null,
@@ -185,7 +185,7 @@ describe('BYO S3/R2 client & keychain credential redaction', () => {
 
       expect(putCount).toBe(2); // thumbnail + video directly to user's R2 bucket
       expect(registeredPayload?.existingVideoId).toBe('existing123');
-      expect(String(registeredPayload?.mediaUrl)).toMatch(/^https:\/\/videos\.mybrand\.example\/freeloom\//);
+      expect(String(registeredPayload?.mediaUrl)).toMatch(/^https:\/\/videos\.mybrand\.example\/yarn\//);
       expect(res.recording.share?.storageTier).toBe('byo');
       expect(res.recording.share?.expiresAt).toBeNull();
       expect(res.qrSvg).toContain('<svg');

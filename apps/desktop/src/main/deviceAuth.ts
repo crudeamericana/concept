@@ -6,7 +6,7 @@ import {
   type ByoConfigInput,
   type ByoPublicConfig,
   type DesktopSettings,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 
 export interface SafeStorageAdapter {
   isEncryptionAvailable: () => boolean;
@@ -15,7 +15,7 @@ export interface SafeStorageAdapter {
 }
 
 const DEFAULT_API_BASE_URL =
-  process.env.FREELOOM_API_BASE_URL?.trim() || 'http://localhost:8787';
+  process.env.YARN_API_BASE_URL?.trim() || 'http://localhost:8787';
 
 const EMPTY_BYO_PUBLIC_CONFIG: ByoPublicConfig = {
   configured: false,
@@ -26,7 +26,7 @@ const EMPTY_BYO_PUBLIC_CONFIG: ByoPublicConfig = {
   accessKeyIdPreview: '',
   hasSecretKey: false,
   publicBaseUrl: '',
-  keyPrefix: 'freeloom',
+  keyPrefix: 'yarn',
 };
 
 export function redactByoConfig(config: ByoConfigInput | null): ByoPublicConfig {

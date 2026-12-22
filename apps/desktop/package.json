@@ -1,8 +1,8 @@
 {
-  "name": "@freeloom/desktop",
+  "name": "@yarn/desktop",
   "version": "0.1.0",
-  "description": "Free Loom Desktop — local-first screen, camera, and audio recorder with instant sharing and on-device AI",
-  "author": "Free Loom Contributors",
+  "description": "Yarn — local-first screen, camera, and audio recorder with instant sharing and on-device AI",
+  "author": "Yarn Contributors",
   "private": true,
   "type": "module",
   "main": "./dist-electron/main/index.js",
@@ -18,7 +18,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@freeloom/shared": "workspace:*",
+    "@yarn/shared": "workspace:*",
     "qrcode": "^1.5.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

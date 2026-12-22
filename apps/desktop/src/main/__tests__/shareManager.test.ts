@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import type { InitVideoResponse, ShareProgressEvent } from '@freeloom/shared';
+import type { InitVideoResponse, ShareProgressEvent } from '@yarn/shared';
 import { DeviceAuthStore } from '../deviceAuth.js';
 import { probeFfmpeg } from '../ffmpeg.js';
 import { LibraryDatabase } from '../libraryDb.js';
@@ -14,7 +14,7 @@ const execFileAsync = promisify(execFile);
 
 describe('DeviceAuthStore & offline QR generation', () => {
   it('persists a stable 256-bit device hash and API settings', async () => {
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'freeloom-auth-'));
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'yarn-auth-'));
     try {
       const store1 = new DeviceAuthStore(tmpDir);
       const hash1 = await store1.getDeviceHash();
@@ -24,15 +24,15 @@ describe('DeviceAuthStore & offline QR generation', () => {
       const store2 = new DeviceAuthStore(tmpDir);
       expect(await store2.getDeviceHash()).toBe(hash1);
 
-      const updated = await store2.updateSettings({ apiBaseUrl: 'https://api.freeloom.example/' });
-      expect(updated.apiBaseUrl).toBe('https://api.freeloom.example');
+      const updated = await store2.updateSettings({ apiBaseUrl: 'https://api.yarn.example/' });
+      expect(updated.apiBaseUrl).toBe('https://api.yarn.example');
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
 
   it('generates a valid SVG QR code locally without network calls', async () => {
-    const svg = await generateQrSvg('https://v.freeloom.example/abc1234567');
+    const svg = await generateQrSvg('https://v.yarn.example/abc1234567');
     expect(svg).toContain('<svg');
     expect(svg).toContain('</svg>');
   });
@@ -45,10 +45,10 @@ describe('ShareManager end-to-end desktop share & unpublish flow', () => {
       return;
     }
 
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'freeloom-share-'));
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'yarn-share-'));
     const db = new LibraryDatabase(path.join(tmpRoot, 'library.sqlite'));
     const auth = new DeviceAuthStore(tmpRoot);
-    await auth.updateSettings({ apiBaseUrl: 'https://api.freeloom.test' });
+    await auth.updateSettings({ apiBaseUrl: 'https://api.yarn.test' });
 
     try {
       const recDir = path.join(tmpRoot, 'recordings', 'rec-share-1');
@@ -88,15 +88,15 @@ describe('ShareManager end-to-end desktop share & unpublish flow', () => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         const method = init?.method ?? 'GET';
 
-        if (method === 'POST' && url === 'https://api.freeloom.test/api/v1/videos/init') {
+        if (method === 'POST' && url === 'https://api.yarn.test/api/v1/videos/init') {
           const res: InitVideoResponse = {
             id: 'shr1234567',
-            shareUrl: 'https://v.freeloom.test/shr1234567',
+            shareUrl: 'https://v.yarn.test/shr1234567',
             status: 'uploading',
             expiresAt: Date.now() + 45 * 86400 * 1000,
             objectKey: 'v/shr1234567/tok.mp4',
-            mediaUrl: 'https://free-media.freeloom.test/v/shr1234567/tok.mp4',
-            thumbnailUrl: 'https://free-media.freeloom.test/v/shr1234567/tok.jpg',
+            mediaUrl: 'https://free-media.yarn.test/v/shr1234567/tok.mp4',
+            thumbnailUrl: 'https://free-media.yarn.test/v/shr1234567/tok.jpg',
             transcriptUrl: null,
             uploadTargets: {
               video: {
@@ -125,11 +125,11 @@ describe('ShareManager end-to-end desktop share & unpublish flow', () => {
           return new Response(null, { status: 200 });
         }
 
-        if (method === 'POST' && url === 'https://api.freeloom.test/api/v1/videos/shr1234567/complete') {
+        if (method === 'POST' && url === 'https://api.yarn.test/api/v1/videos/shr1234567/complete') {
           return new Response(JSON.stringify({ id: 'shr1234567', status: 'active' }), { status: 200 });
         }
 
-        if (method === 'DELETE' && url === 'https://api.freeloom.test/api/v1/videos/shr1234567') {
+        if (method === 'DELETE' && url === 'https://api.yarn.test/api/v1/videos/shr1234567') {
           deletedShareId = 'shr1234567';
           return new Response(JSON.stringify({ ok: true }), { status: 200 });
         }
@@ -144,7 +144,7 @@ describe('ShareManager end-to-end desktop share & unpublish flow', () => {
         stages.push(evt.stage);
       });
 
-      expect(result.shareUrl).toBe('https://v.freeloom.test/shr1234567');
+      expect(result.shareUrl).toBe('https://v.yarn.test/shr1234567');
       expect(result.qrSvg).toContain('<svg');
       expect(result.recording.share?.status).toBe('active');
       expect(uploadedKinds).toEqual(['thumbnail', 'video']);

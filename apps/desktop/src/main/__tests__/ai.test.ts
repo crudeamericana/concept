@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import type { AiModelCatalogEntry, AiModelDownloadProgress } from '@freeloom/shared';
+import type { AiModelCatalogEntry, AiModelDownloadProgress } from '@yarn/shared';
 import { AiModelManager } from '../aiModelManager.js';
 import {
   extractAudio16kWav,
@@ -21,7 +21,7 @@ const execFileAsync = promisify(execFile);
 
 describe('AiModelManager (opt-in downloads, SHA-256 verification, uninstall)', () => {
   it('downloads a model, verifies SHA-256, registers it in SQLite, and cleanly uninstalls it', async () => {
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'freeloom-ai-models-'));
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'yarn-ai-models-'));
     const db = new LibraryDatabase(path.join(tmpRoot, 'library.sqlite'));
     const payload = Buffer.from('synthetic-open-model-weights-v1');
     const expectedSha256 = createHash('sha256').update(payload).digest('hex');
@@ -36,7 +36,7 @@ describe('AiModelManager (opt-in downloads, SHA-256 verification, uninstall)', (
         description: 'Unit test model',
         filename: 'test-whisper.bin',
         approxSizeBytes: payload.byteLength,
-        downloadUrl: 'https://models.freeloom.test/test-whisper.bin',
+        downloadUrl: 'https://models.yarn.test/test-whisper.bin',
         expectedSha256,
       },
       {
@@ -48,7 +48,7 @@ describe('AiModelManager (opt-in downloads, SHA-256 verification, uninstall)', (
         description: 'Should fail checksum',
         filename: 'bad.rnnn',
         approxSizeBytes: payload.byteLength,
-        downloadUrl: 'https://models.freeloom.test/bad.rnnn',
+        downloadUrl: 'https://models.yarn.test/bad.rnnn',
         expectedSha256: '0'.repeat(64),
       },
     ];
@@ -135,7 +135,7 @@ describe('Local AI runner (whisper.cpp JSON parser, 16kHz WAV, RNNoise filter, e
       return;
     }
 
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'freeloom-wav-'));
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'yarn-wav-'));
     try {
       const mp4Path = path.join(tmpDir, 'sample.mp4');
       const wavPath = path.join(tmpDir, 'audio.wav');

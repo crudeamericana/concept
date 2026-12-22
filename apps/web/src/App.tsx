@@ -9,10 +9,11 @@ import {
   type PublicReaction,
   type PublicVideoPayload,
   type Transcript,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 import { computeMarkerPercent, formatTimeMs, transcriptToWebVtt } from './viewerUtils.js';
+import { YarnIcon } from './YarnIcon.js';
 
-const VIEWER_NAME_KEY = 'freeloom_viewer_name';
+const VIEWER_NAME_KEY = 'yarn_viewer_name';
 
 function getVideoIdFromPath(): string | null {
   const seg = window.location.pathname.replace(/^\/+|\/+$/g, '');
@@ -263,11 +264,15 @@ export function App() {
 
   if (!videoId) {
     return (
-      <main style={{ fontFamily: 'system-ui, sans-serif', maxWidth: 680, margin: '64px auto', padding: '0 24px' }}>
-        <h1>Free Loom Viewer</h1>
-        <p>
-          Open a shared recording link (e.g. <code>/&lt;video-id&gt;</code>) to watch, react, and
-          leave timestamped comments — no account required.
+      <main className="viewer-card">
+        <div className="viewer-brand">
+          <YarnIcon size={22} />
+          <span>Yarn</span>
+        </div>
+        <h1 style={{ margin: '0 0 8px', fontSize: 22 }}>Shared recordings, kept simple.</h1>
+        <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>
+          Open a shared link (e.g. <code>/&lt;video-id&gt;</code>) to watch, react, and leave
+          timestamped comments — no account required.
         </p>
       </main>
     );
@@ -275,26 +280,38 @@ export function App() {
 
   if (error) {
     return (
-      <main style={{ fontFamily: 'system-ui, sans-serif', maxWidth: 680, margin: '64px auto', padding: '0 24px' }}>
-        <h1>Recording Unavailable</h1>
-        <p>{error}</p>
+      <main className="viewer-card">
+        <div className="viewer-brand">
+          <YarnIcon size={22} />
+          <span>Yarn</span>
+        </div>
+        <h1 style={{ margin: '0 0 8px', fontSize: 20 }}>Recording Unavailable</h1>
+        <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>{error}</p>
       </main>
     );
   }
 
   if (!video) {
     return (
-      <main style={{ fontFamily: 'system-ui, sans-serif', maxWidth: 680, margin: '64px auto', padding: '0 24px' }}>
-        <p>Loading recording…</p>
+      <main className="viewer-card">
+        <div className="viewer-brand">
+          <YarnIcon size={22} />
+          <span>Yarn</span>
+        </div>
+        <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>Loading recording…</p>
       </main>
     );
   }
 
   if (video.status === 'uploading') {
     return (
-      <main style={{ fontFamily: 'system-ui, sans-serif', maxWidth: 680, margin: '64px auto', padding: '0 24px' }}>
-        <h1>{video.title}</h1>
-        <p>
+      <main className="viewer-card">
+        <div className="viewer-brand">
+          <YarnIcon size={22} />
+          <span>Yarn</span>
+        </div>
+        <h1 style={{ margin: '0 0 8px', fontSize: 20 }}>{video.title}</h1>
+        <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>
           The creator is finishing uploading this recording. Playback will appear automatically as
           soon as it is ready…
         </p>
@@ -304,11 +321,15 @@ export function App() {
 
   if (video.status === 'expired') {
     return (
-      <main style={{ fontFamily: 'system-ui, sans-serif', maxWidth: 680, margin: '64px auto', padding: '0 24px' }}>
-        <h1>{video.title}</h1>
-        <p>
+      <main className="viewer-card">
+        <div className="viewer-brand">
+          <YarnIcon size={22} />
+          <span>Yarn</span>
+        </div>
+        <h1 style={{ margin: '0 0 8px', fontSize: 20 }}>{video.title}</h1>
+        <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>
           This free-tier recording has expired. The creator can restore this exact link from their
-          local Free Loom desktop library or move it to BYO / Paid permanent hosting.
+          local Yarn desktop library or move it to BYO / Paid permanent hosting.
         </p>
       </main>
     );
@@ -317,7 +338,7 @@ export function App() {
   const effectiveDurationMs = Math.max(durationMs, video.durationMs, 1);
 
   return (
-    <div style={{ fontFamily: 'system-ui, sans-serif', maxWidth: 1220, margin: '0 auto', padding: '24px 20px 48px' }}>
+    <div className="viewer-shell">
       <header
         style={{
           display: 'flex',
@@ -325,12 +346,18 @@ export function App() {
           alignItems: 'center',
           gap: 16,
           marginBottom: 18,
+          paddingBottom: 14,
+          borderBottom: '1px solid var(--border)',
           flexWrap: 'wrap',
         }}
       >
         <div>
+          <div className="viewer-brand" style={{ marginBottom: 4 }}>
+            <YarnIcon size={18} />
+            <span>Yarn</span>
+          </div>
           <h1 style={{ margin: 0, fontSize: 22 }}>{video.title}</h1>
-          <div style={{ fontSize: 13, color: '#6b7280', marginTop: 4 }}>
+          <div style={{ fontSize: 13, color: 'var(--ink-muted)', marginTop: 4 }}>
             {video.storageTier === 'free' && video.expiresAt
               ? `Free hosted · expires ${new Date(video.expiresAt).toLocaleDateString()}`
               : video.storageTier === 'byo'
@@ -351,8 +378,9 @@ export function App() {
             style={{
               padding: '7px 14px',
               borderRadius: 8,
-              border: '1px solid #d1d5db',
-              background: '#fff',
+              border: '1px solid var(--border-strong)',
+              background: 'var(--bg-surface)',
+              color: 'var(--ink)',
               fontWeight: 600,
               cursor: 'pointer',
               fontSize: 13,
@@ -369,9 +397,9 @@ export function App() {
             style={{
               padding: '7px 12px',
               borderRadius: 8,
-              border: '1px solid #e5e7eb',
-              background: '#fff',
-              color: '#6b7280',
+              border: '1px solid var(--border)',
+              background: 'var(--bg-surface)',
+              color: 'var(--ink-secondary)',
               cursor: 'pointer',
               fontSize: 13,
             }}
@@ -381,7 +409,7 @@ export function App() {
         </div>
       </header>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 340px', gap: 22, alignItems: 'start' }}>
+      <div className="viewer-grid">
         <section>
           {video.mediaUrl && (
             <video
@@ -410,9 +438,9 @@ export function App() {
               position: 'relative',
               height: 28,
               marginTop: 10,
-              background: '#f3f4f6',
+              background: 'var(--bg-chrome)',
               borderRadius: 8,
-              border: '1px solid #e5e7eb',
+              border: '1px solid var(--border)',
             }}
             title="Click any marker to jump to that moment"
           >
@@ -423,7 +451,7 @@ export function App() {
                 top: 0,
                 bottom: 0,
                 width: `${computeMarkerPercent(currentTimeMs, effectiveDurationMs)}%`,
-                background: 'rgba(37, 99, 235, 0.14)',
+                background: 'var(--accent-soft)',
                 borderRadius: 8,
                 pointerEvents: 'none',
               }}
@@ -465,8 +493,8 @@ export function App() {
                     width: 8,
                     height: 8,
                     borderRadius: '50%',
-                    border: '1px solid #fff',
-                    background: '#2563eb',
+                    border: '1px solid var(--bg-surface)',
+                    background: 'var(--accent-solid)',
                     cursor: 'pointer',
                     padding: 0,
                   }}
@@ -500,18 +528,18 @@ export function App() {
                       fontSize: 16,
                       padding: '5px 10px',
                       borderRadius: 999,
-                      border: '1px solid #e5e7eb',
-                      background: '#fff',
+                      border: '1px solid var(--border)',
+                      background: 'var(--bg-surface)',
                       cursor: 'pointer',
                     }}
                   >
                     <span>{emoji}</span>
-                    {count > 0 && <span style={{ fontSize: 12, color: '#4b5563' }}>{count}</span>}
+                    {count > 0 && <span style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>{count}</span>}
                   </button>
                 );
               })}
               {reactionPulse && (
-                <span style={{ fontSize: 12, color: '#2563eb', fontWeight: 600 }}>
+                <span style={{ fontSize: 12, color: 'var(--accent)', fontWeight: 600 }}>
                   {reactionPulse}
                 </span>
               )}
@@ -526,9 +554,9 @@ export function App() {
                   style={{
                     padding: '4px 8px',
                     borderRadius: 6,
-                    border: '1px solid #d1d5db',
-                    background: speed === s ? '#111827' : '#fff',
-                    color: speed === s ? '#fff' : '#111827',
+                    border: '1px solid var(--border-strong)',
+                    background: speed === s ? 'var(--ink)' : 'var(--bg-surface)',
+                    color: speed === s ? 'var(--bg-surface)' : 'var(--ink)',
                     fontWeight: speed === s ? 600 : 400,
                     fontSize: 12,
                     cursor: 'pointer',
@@ -552,8 +580,8 @@ export function App() {
                   style={{
                     padding: '4px 8px',
                     borderRadius: 6,
-                    border: '1px solid #d1d5db',
-                    background: '#fff',
+                    border: '1px solid var(--border-strong)',
+                    background: 'var(--bg-surface)',
                     fontSize: 12,
                     cursor: 'pointer',
                   }}
@@ -568,10 +596,10 @@ export function App() {
         {/* Right Sidebar: Timestamped Comments & Synced Transcript */}
         <aside
           style={{
-            border: '1px solid #e5e7eb',
+            border: '1px solid var(--border)',
             borderRadius: 12,
             padding: 14,
-            background: '#fafafa',
+            background: 'var(--bg-subtle)',
             display: 'flex',
             flexDirection: 'column',
             gap: 12,
@@ -585,9 +613,9 @@ export function App() {
                 flex: 1,
                 padding: '6px 10px',
                 borderRadius: 8,
-                border: '1px solid #d1d5db',
-                background: sidebarTab === 'comments' ? '#111827' : '#fff',
-                color: sidebarTab === 'comments' ? '#fff' : '#111827',
+                border: '1px solid var(--border-strong)',
+                background: sidebarTab === 'comments' ? 'var(--ink)' : 'var(--bg-surface)',
+                color: sidebarTab === 'comments' ? 'var(--bg-surface)' : 'var(--ink)',
                 fontWeight: 600,
                 fontSize: 13,
                 cursor: 'pointer',
@@ -602,9 +630,9 @@ export function App() {
                 flex: 1,
                 padding: '6px 10px',
                 borderRadius: 8,
-                border: '1px solid #d1d5db',
-                background: sidebarTab === 'transcript' ? '#111827' : '#fff',
-                color: sidebarTab === 'transcript' ? '#fff' : '#111827',
+                border: '1px solid var(--border-strong)',
+                background: sidebarTab === 'transcript' ? 'var(--ink)' : 'var(--bg-surface)',
+                color: sidebarTab === 'transcript' ? 'var(--bg-surface)' : 'var(--ink)',
                 fontWeight: 600,
                 fontSize: 13,
                 cursor: 'pointer',
@@ -622,7 +650,7 @@ export function App() {
                   onChange={(e) => setAuthorName(e.target.value)}
                   placeholder="Your display name (no account needed)"
                   maxLength={64}
-                  style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid #d1d5db', fontSize: 13 }}
+                  style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border-strong)', fontSize: 13 }}
                 />
                 <textarea
                   value={commentBody}
@@ -630,10 +658,10 @@ export function App() {
                   placeholder="Add a comment…"
                   rows={2}
                   maxLength={2000}
-                  style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid #d1d5db', fontSize: 13, resize: 'vertical' }}
+                  style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border-strong)', fontSize: 13, resize: 'vertical' }}
                 />
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <label style={{ fontSize: 12, color: '#4b5563' }}>
+                  <label style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
                     <input
                       type="checkbox"
                       checked={pinTimestamp}
@@ -648,8 +676,8 @@ export function App() {
                       padding: '6px 12px',
                       borderRadius: 8,
                       border: 'none',
-                      background: '#2563eb',
-                      color: '#fff',
+                      background: 'var(--accent-solid)',
+                      color: '#1C1C1E',
                       fontWeight: 600,
                       fontSize: 13,
                       cursor: 'pointer',
@@ -663,7 +691,7 @@ export function App() {
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: 420, overflowY: 'auto' }}>
                 {video.comments.length === 0 ? (
-                  <p style={{ fontSize: 13, color: '#6b7280', margin: '8px 0' }}>
+                  <p style={{ fontSize: 13, color: 'var(--ink-muted)', margin: '8px 0' }}>
                     No comments yet. Be the first to leave feedback!
                   </p>
                 ) : (
@@ -671,8 +699,8 @@ export function App() {
                     <div
                       key={cm.id}
                       style={{
-                        background: '#fff',
-                        border: '1px solid #e5e7eb',
+                        background: 'var(--bg-surface)',
+                        border: '1px solid var(--border)',
                         borderRadius: 8,
                         padding: 10,
                         fontSize: 13,
@@ -685,8 +713,8 @@ export function App() {
                             type="button"
                             onClick={() => seekToMs(cm.timestampMs!)}
                             style={{
-                              background: '#eff6ff',
-                              color: '#1d4ed8',
+                              background: 'var(--accent-soft)',
+                              color: 'var(--accent)',
                               border: 'none',
                               borderRadius: 999,
                               padding: '2px 8px',
@@ -699,7 +727,7 @@ export function App() {
                           </button>
                         )}
                       </div>
-                      <div style={{ whiteSpace: 'pre-wrap', color: '#1f2937' }}>{cm.body}</div>
+                      <div style={{ whiteSpace: 'pre-wrap', color: 'var(--ink)' }}>{cm.body}</div>
                     </div>
                   ))
                 )}
@@ -708,7 +736,7 @@ export function App() {
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {!transcript ? (
-                <p style={{ fontSize: 13, color: '#6b7280', margin: '8px 0' }}>
+                <p style={{ fontSize: 13, color: 'var(--ink-muted)', margin: '8px 0' }}>
                   No transcript was included with this recording.
                 </p>
               ) : (
@@ -718,7 +746,7 @@ export function App() {
                     value={transcriptQuery}
                     onChange={(e) => setTranscriptQuery(e.target.value)}
                     placeholder="Search transcript…"
-                    style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid #d1d5db', fontSize: 13 }}
+                    style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border-strong)', fontSize: 13 }}
                   />
                   <div style={{ lineHeight: 1.7, fontSize: 13, maxHeight: 420, overflowY: 'auto' }}>
                     {filteredTranscriptWords.map((w) => {
@@ -730,8 +758,8 @@ export function App() {
                           onClick={() => seekToMs(w.startMs)}
                           style={{
                             border: 'none',
-                            background: active ? '#dbeafe' : 'transparent',
-                            color: '#111827',
+                            background: active ? 'var(--accent-soft)' : 'transparent',
+                            color: 'var(--ink)',
                             borderRadius: 4,
                             padding: '1px 3px',
                             marginRight: 2,
@@ -767,7 +795,7 @@ export function App() {
           <div
             onClick={(e) => e.stopPropagation()}
             style={{
-              background: '#fff',
+              background: 'var(--bg-surface)',
               borderRadius: 12,
               padding: 20,
               width: 360,
@@ -787,7 +815,7 @@ export function App() {
                 <select
                   value={reportReason}
                   onChange={(e) => setReportReason(e.target.value as typeof reportReason)}
-                  style={{ padding: 8, borderRadius: 6, border: '1px solid #d1d5db' }}
+                  style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border-strong)' }}
                 >
                   <option value="spam">Spam or scam</option>
                   <option value="copyright">Copyright / DMCA</option>
@@ -800,7 +828,7 @@ export function App() {
                   onChange={(e) => setReportDetails(e.target.value)}
                   placeholder="Optional details…"
                   rows={3}
-                  style={{ padding: 8, borderRadius: 6, border: '1px solid #d1d5db' }}
+                  style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border-strong)' }}
                 />
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                   <button type="button" onClick={() => setShowReportModal(false)}>

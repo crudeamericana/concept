@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { InitVideoResponse, UserAccountInfo } from '@freeloom/shared';
+import type { InitVideoResponse, UserAccountInfo } from '@yarn/shared';
 import { createApp } from '../app.js';
 import { createStripeSignatureHeader, verifyStripeWebhookSignature } from '../stripe.js';
 import type { UserRow, VideoRow, WorkerEnv } from '../types.js';
@@ -172,8 +172,8 @@ function createBillingTestEnv() {
     PAID_BUCKET: makeBucket(paidObjects),
     ALLOW_DEV_MAGIC_LINK: 'true',
     STRIPE_WEBHOOK_SECRET: 'whsec_test_secret_123',
-    PUBLIC_WEB_BASE_URL: 'https://v.freeloom.test',
-    PAID_MEDIA_BASE_URL: 'https://paid-media.freeloom.test',
+    PUBLIC_WEB_BASE_URL: 'https://v.yarn.test',
+    PAID_MEDIA_BASE_URL: 'https://paid-media.yarn.test',
     UPLOAD_SIGNING_SECRET: 'test-upload-secret',
   };
 
@@ -375,7 +375,7 @@ describe('Phase 5: Magic-link auth, Paid 2K hosting, 30-day grace, and Paid -> B
           width: 2560,
           height: 1440,
           sizeBytes: 4096,
-          mediaUrl: 'https://videos.mybrand.com/freeloom/tour.mp4',
+          mediaUrl: 'https://videos.mybrand.com/yarn/tour.mp4',
           existingVideoId: paidInit.id,
         }),
       },

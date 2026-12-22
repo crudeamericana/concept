@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { InitVideoResponse } from '@freeloom/shared';
+import type { InitVideoResponse } from '@yarn/shared';
 import { createApp } from '../app.js';
 import { createR2PresignedPutUrl } from '../r2Presign.js';
 import type { CommentRow, ReactionRow, VideoRow, WorkerEnv } from '../types.js';
@@ -193,9 +193,9 @@ function createMockEnv(overrides?: Partial<WorkerEnv>): {
       FREE_BUCKET: makeMockBucket(freeObjects),
       PAID_BUCKET: makeMockBucket(new Map()),
       FREE_EXPIRY_DAYS: '45',
-      PUBLIC_WEB_BASE_URL: 'https://v.freeloom.test',
-      FREE_MEDIA_BASE_URL: 'https://free-media.freeloom.test',
-      PAID_MEDIA_BASE_URL: 'https://paid-media.freeloom.test',
+      PUBLIC_WEB_BASE_URL: 'https://v.yarn.test',
+      FREE_MEDIA_BASE_URL: 'https://free-media.yarn.test',
+      PAID_MEDIA_BASE_URL: 'https://paid-media.yarn.test',
       UPLOAD_SIGNING_SECRET: 'test-upload-secret',
       ...overrides,
     },
@@ -213,7 +213,7 @@ describe('R2 SigV4 presigner', () => {
       accountId: 'acc123',
       accessKeyId: 'AKIAEXAMPLE',
       secretAccessKey: 'supersecret',
-      bucketName: 'freeloom-free',
+      bucketName: 'yarn-free',
       objectKey: 'v/abc123/tok.mp4',
       contentType: 'video/mp4',
       expiresInSeconds: 900,
@@ -222,7 +222,7 @@ describe('R2 SigV4 presigner', () => {
 
     const parsed = new URL(url);
     expect(parsed.origin).toBe('https://acc123.r2.cloudflarestorage.com');
-    expect(parsed.pathname).toBe('/freeloom-free/v/abc123/tok.mp4');
+    expect(parsed.pathname).toBe('/yarn-free/v/abc123/tok.mp4');
     expect(parsed.searchParams.get('X-Amz-Algorithm')).toBe('AWS4-HMAC-SHA256');
     expect(parsed.searchParams.get('X-Amz-Credential')).toBe(
       'AKIAEXAMPLE/20261219/auto/s3/aws4_request'
@@ -232,7 +232,7 @@ describe('R2 SigV4 presigner', () => {
   });
 });
 
-describe('freeloom-api Phase 2 routes', () => {
+describe('yarn-api Phase 2 routes', () => {
   it('completes full init -> upload -> complete -> viewer GET -> delete lifecycle', async () => {
     const app = createApp();
     const { env, freeObjects } = createMockEnv();

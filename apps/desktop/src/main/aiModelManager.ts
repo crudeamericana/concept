@@ -9,7 +9,7 @@ import {
   type AiModelKind,
   type AiModelStatus,
   type InstalledAiModel,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 import type { LibraryDatabase } from './libraryDb.js';
 
 type FetchLike = typeof fetch;

@@ -1,9 +1,9 @@
-import type { UpdateCheckResult } from '@freeloom/shared';
+import type { UpdateCheckResult } from '@yarn/shared';
 
 type FetchLike = typeof fetch;
 
 const DEFAULT_RELEASE_REPO =
-  process.env.FREELOOM_RELEASE_REPO?.trim() || 'crudeamericana/concept';
+  process.env.YARN_RELEASE_REPO?.trim() || 'crudeamericana/concept';
 
 function parseSemver(version: string): [number, number, number] {
   const clean = version.trim().replace(/^v/i, '').split('-')[0] ?? '0.0.0';
@@ -46,7 +46,7 @@ export async function checkForAppUpdate(
     const res = await fetchImpl(`https://api.github.com/repos/${repoSlug}/releases/latest`, {
       headers: {
         Accept: 'application/vnd.github+json',
-        'User-Agent': `FreeLoomDesktop/${currentVersion}`,
+        'User-Agent': `YarnDesktop/${currentVersion}`,
       },
     });
 

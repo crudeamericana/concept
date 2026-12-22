@@ -1,4 +1,4 @@
-import type { Transcript, TranscriptWord } from '@freeloom/shared';
+import type { Transcript, TranscriptWord } from '@yarn/shared';
 
 export function formatTimeMs(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));

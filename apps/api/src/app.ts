@@ -19,7 +19,7 @@ import {
   type InitVideoResponse,
   type PublicVideoPayload,
   type UploadTarget,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 import {
   authenticateBearerUser,
   formatAccountInfo,
@@ -41,7 +41,7 @@ import {
 import type { CommentRow, ReactionRow, UserRow, VideoRow, WorkerEnv } from './types.js';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
-const DEV_UPLOAD_SECRET_FALLBACK = 'freeloom-dev-upload-secret-change-in-prod';
+const DEV_UPLOAD_SECRET_FALLBACK = 'yarn-dev-upload-secret-change-in-prod';
 
 function parseExpiryDays(raw?: string): number {
   const parsed = Number(raw);
@@ -114,8 +114,8 @@ async function buildUploadTarget(params: {
   const { env, requestOrigin, videoId, tier, objectKey, kind, contentType } = params;
   const bucketName =
     tier === 'paid'
-      ? (env.PAID_BUCKET_NAME ?? 'freeloom-paid')
-      : (env.FREE_BUCKET_NAME ?? 'freeloom-free');
+      ? (env.PAID_BUCKET_NAME ?? 'yarn-paid')
+      : (env.FREE_BUCKET_NAME ?? 'yarn-free');
 
   if (env.R2_ACCOUNT_ID && env.R2_ACCESS_KEY_ID && env.R2_SECRET_ACCESS_KEY) {
     const presigned = await createR2PresignedPutUrl({
@@ -153,7 +153,7 @@ export function createApp() {
   app.use('/api/*', cors());
 
   app.get('/health', (c) => {
-    return c.json({ ok: true, service: 'freeloom-api' });
+    return c.json({ ok: true, service: 'yarn-api' });
   });
 
   // ---------------------------------------------------------------------------
@@ -273,7 +273,7 @@ export function createApp() {
       return c.json({ error: 'Stripe billing is not configured on this server' }, 503);
     }
 
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.freeloom.example').replace(/\/$/, '');
+    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.yarn.example').replace(/\/$/, '');
     const session = await createStripeCheckoutSession({
       stripeSecretKey: c.env.STRIPE_SECRET_KEY,
       priceId: c.env.STRIPE_PRICE_ID_PAID_10,
@@ -297,7 +297,7 @@ export function createApp() {
       return c.json({ error: 'Stripe billing is not configured on this server' }, 503);
     }
 
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.freeloom.example').replace(/\/$/, '');
+    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.yarn.example').replace(/\/$/, '');
     const portal = await createStripePortalSession({
       stripeSecretKey: c.env.STRIPE_SECRET_KEY,
       customerId: user.stripe_customer_id,
@@ -440,7 +440,7 @@ export function createApp() {
     const transcriptKey = getDerivedCompanionKey(objectKey, 'transcript');
 
     const requestOrigin = new URL(c.req.url).origin;
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.freeloom.example').replace(/\/$/, '');
+    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.yarn.example').replace(/\/$/, '');
     const mediaBase = (
       data.storageTier === 'paid'
         ? (c.env.PAID_MEDIA_BASE_URL ?? `${requestOrigin}/api/v1/media/paid`)
@@ -675,7 +675,7 @@ export function createApp() {
         .run();
     }
 
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.freeloom.example').replace(/\/$/, '');
+    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.yarn.example').replace(/\/$/, '');
     return c.json({
       id,
       status: 'active',
@@ -763,7 +763,7 @@ export function createApp() {
     const data = parsed.data;
     const now = Date.now();
     const videoId = data.existingVideoId ?? nanoid(10);
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.freeloom.example').replace(/\/$/, '');
+    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.yarn.example').replace(/\/$/, '');
 
     if (data.existingVideoId) {
       const existing = await c.env.DB.prepare('SELECT * FROM videos WHERE id = ?')

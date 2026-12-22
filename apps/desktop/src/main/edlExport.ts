@@ -12,7 +12,7 @@ import {
   type SpikeExportResult,
   type StorageTier,
   type TimeRange,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 import {
   probeFfmpeg,
   probeMediaInfo,
@@ -186,7 +186,7 @@ async function renderSingleEdlPass(params: {
 
   const scriptPath = path.join(
     os.tmpdir(),
-    `freeloom-edl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.ffscript`
+    `yarn-edl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.ffscript`
   );
   await writeFile(scriptPath, scriptContent, 'utf8');
 
@@ -301,7 +301,7 @@ export async function exportEdlToFaststartMp4(params: {
     });
   } else {
     // Batched render for very high segment counts (>40 transcript cuts) to keep memory bounded
-    const batchDir = await mkdtemp(path.join(os.tmpdir(), 'freeloom-edl-batch-'));
+    const batchDir = await mkdtemp(path.join(os.tmpdir(), 'yarn-edl-batch-'));
     try {
       const batchFiles: string[] = [];
       for (let i = 0; i < segments.length; i += BATCH_CHUNK_SIZE) {

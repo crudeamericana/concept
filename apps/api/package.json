@@ -1,17 +1,19 @@
 {
-  "name": "@freeloom/api",
+  "name": "@yarn/api",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
     "build": "tsc -p tsconfig.json --noEmit",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "db:migrate:local": "wrangler d1 migrations apply freeloom-db --local"
+    "db:migrate:local": "wrangler d1 migrations apply yarn-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply yarn-db --remote"
   },
   "dependencies": {
-    "@freeloom/shared": "workspace:*",
+    "@yarn/shared": "workspace:*",
     "hono": "^4.7.5",
     "nanoid": "^5.1.5"
   },

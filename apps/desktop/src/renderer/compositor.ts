@@ -1,4 +1,4 @@
-import type { CameraBubbleState, CaptureRegion } from '@freeloom/shared';
+import type { CameraBubbleState, CaptureRegion } from '@yarn/shared';
 
 export interface CompositorHandle {
   stream: MediaStream;

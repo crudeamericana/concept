@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import type { ProjectEdl } from '@freeloom/shared';
+import type { ProjectEdl } from '@yarn/shared';
 import {
   buildAtempoChain,
   buildEdlFilterScript,
@@ -51,7 +51,7 @@ describe('EDL FFmpeg filtergraph compiler', () => {
       return;
     }
 
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'freeloom-edl-test-'));
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'yarn-edl-test-'));
     try {
       const masterPath = path.join(tmpDir, 'master.mp4');
       const outputPath = path.join(tmpDir, 'export.mp4');

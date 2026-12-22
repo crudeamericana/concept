@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { CameraBubbleState } from '@freeloom/shared';
+import type { CameraBubbleState } from '@yarn/shared';
 
 export function BubbleView() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -23,10 +23,10 @@ export function BubbleView() {
         // Camera unavailable in headless or denied environments
       });
 
-    void window.freeloom?.getCameraBubbleState().then((st: CameraBubbleState) => {
+    void window.yarn?.getCameraBubbleState().then((st: CameraBubbleState) => {
       setMirrored(st.mirrored);
     });
-    const unsubscribe = window.freeloom?.onCameraBubbleChanged((st) => {
+    const unsubscribe = window.yarn?.onCameraBubbleChanged((st) => {
       setMirrored(st.mirrored);
     });
 

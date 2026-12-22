@@ -79,7 +79,7 @@ export const ByoConfigInputSchema = z.object({
     .trim()
     .max(64)
     .regex(/^[A-Za-z0-9/_-]*$/, 'Key prefix may only contain letters, numbers, /, _, -')
-    .default('freeloom'),
+    .default('yarn'),
 });
 
 export type ByoConfigInput = z.infer<typeof ByoConfigInputSchema>;

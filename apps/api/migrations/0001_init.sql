@@ -1,4 +1,4 @@
--- Initial D1 schema for Free Loom Desktop v1
+-- Initial D1 schema for Yarn v1
 
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,

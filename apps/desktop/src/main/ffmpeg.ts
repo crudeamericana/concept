@@ -9,7 +9,7 @@ import {
   type FfmpegCapabilities,
   type SpikeExportRequest,
   type SpikeExportResult,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 
 const execFileAsync = promisify(execFile);
 
@@ -99,12 +99,12 @@ async function canInitializeEncoder(binaryPath: string, encoder: string): Promis
 
 /**
  * Resolves the FFmpeg binary path in priority order:
- * 1. FREELOOM_FFMPEG_PATH environment override
+ * 1. YARN_FFMPEG_PATH environment override
  * 2. Bundled platform sidecar binary under resources/bin/<platform>-<arch>/
  * 3. System PATH ('ffmpeg')
  */
 export function resolveFfmpegBinary(resourcesRoot?: string): string {
-  const envOverride = process.env.FREELOOM_FFMPEG_PATH?.trim();
+  const envOverride = process.env.YARN_FFMPEG_PATH?.trim();
   if (envOverride && existsSync(envOverride)) {
     return envOverride;
   }
@@ -492,7 +492,7 @@ export async function concatenateSegmentsToMasterMp4(
 
     filterScriptPath = path.join(
       os.tmpdir(),
-      `freeloom-concat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.ffscript`
+      `yarn-concat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.ffscript`
     );
     await writeFile(filterScriptPath, filterLines.join('\n'), 'utf8');
   }

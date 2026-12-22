@@ -33,6 +33,6 @@ export function buildOgMetaTags(meta: OgVideoMeta): string {
 
 export function injectOgMeta(html: string, meta: OgVideoMeta): string {
   return html
-    .replace('<title>Free Loom Viewer</title>', `<title>${escapeHtmlAttr(meta.title)}</title>`)
+    .replace('<title>Yarn Viewer</title>', `<title>${escapeHtmlAttr(meta.title)}</title>`)
     .replace('<!-- OG_META_PLACEHOLDER -->', buildOgMetaTags(meta));
 }

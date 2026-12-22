@@ -8,7 +8,7 @@ import type {
   HudAction,
   LocalRecording,
   RecorderPhase,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 import { createScreenAndBubbleCompositor, type CompositorHandle } from './compositor.js';
 import { PermissionsBanner } from './PermissionsBanner.js';
 
@@ -24,7 +24,7 @@ function formatTimer(ms: number): string {
 }
 
 export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
-  const api = window.freeloom;
+  const api = window.yarn;
   const [captureMode, setCaptureMode] = useState<CaptureMode>('screen');
   const [sources, setSources] = useState<CaptureSource[]>([]);
   const [selectedSourceId, setSelectedSourceId] = useState('');
@@ -461,7 +461,7 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <PermissionsBanner />
-      <section style={{ border: '1px solid #e5e7eb', borderRadius: 12, padding: 16 }}>
+      <section style={{ border: '1px solid var(--border)', borderRadius: 12, padding: 16 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
           <div style={{ display: 'flex', gap: 8 }}>
             {(['screen', 'window', 'region'] as const).map((mode) => (
@@ -473,9 +473,9 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
                 style={{
                   padding: '6px 12px',
                   borderRadius: 8,
-                  border: '1px solid #d1d5db',
-                  background: captureMode === mode ? '#111827' : '#fff',
-                  color: captureMode === mode ? '#fff' : '#111827',
+                  border: '1px solid var(--border-strong)',
+                  background: captureMode === mode ? 'var(--ink)' : 'var(--bg-surface)',
+                  color: captureMode === mode ? 'var(--bg-surface)' : 'var(--ink)',
                   fontWeight: captureMode === mode ? 600 : 400,
                   cursor: isBusy ? 'not-allowed' : 'pointer',
                 }}
@@ -489,7 +489,7 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
             type="button"
             disabled={isBusy}
             onClick={() => void refreshDevicesAndSources()}
-            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}
+            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer' }}
           >
             Refresh Sources
           </button>
@@ -549,8 +549,8 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
                 textAlign: 'left',
                 padding: 8,
                 borderRadius: 8,
-                border: selectedSourceId === src.id ? '2px solid #2563eb' : '1px solid #d1d5db',
-                background: '#fff',
+                border: selectedSourceId === src.id ? '2px solid var(--accent-solid)' : '1px solid var(--border-strong)',
+                background: 'var(--bg-surface)',
                 cursor: isBusy ? 'not-allowed' : 'pointer',
               }}
             >
@@ -564,7 +564,7 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
       </section>
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
-        <section style={{ border: '1px solid #e5e7eb', borderRadius: 12, padding: 16 }}>
+        <section style={{ border: '1px solid var(--border)', borderRadius: 12, padding: 16 }}>
           <h3 style={{ marginTop: 0, fontSize: 15 }}>Camera Bubble</h3>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
             <button
@@ -576,9 +576,9 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
               style={{
                 padding: '6px 12px',
                 borderRadius: 6,
-                border: '1px solid #d1d5db',
-                background: bubble.visible ? '#111827' : '#fff',
-                color: bubble.visible ? '#fff' : '#111827',
+                border: '1px solid var(--border-strong)',
+                background: bubble.visible ? 'var(--ink)' : 'var(--bg-surface)',
+                color: bubble.visible ? 'var(--bg-surface)' : 'var(--ink)',
                 cursor: 'pointer',
               }}
             >
@@ -599,8 +599,8 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
                 style={{
                   padding: '6px 10px',
                   borderRadius: 6,
-                  border: '1px solid #d1d5db',
-                  background: Math.abs(bubble.normSize - opt.size) < 0.02 ? '#2563eb' : '#fff',
+                  border: '1px solid var(--border-strong)',
+                  background: Math.abs(bubble.normSize - opt.size) < 0.02 ? 'var(--ink)' : 'var(--bg-surface)',
                   color: Math.abs(bubble.normSize - opt.size) < 0.02 ? '#fff' : '#111827',
                   cursor: 'pointer',
                 }}
@@ -620,12 +620,12 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
               Mirror
             </label>
           </div>
-          <p style={{ fontSize: 12, color: '#6b7280', marginBottom: 0 }}>
+          <p style={{ fontSize: 12, color: 'var(--ink-muted)', marginBottom: 0 }}>
             Drag the floating bubble anywhere on screen — even mid-recording.
           </p>
         </section>
 
-        <section style={{ border: '1px solid #e5e7eb', borderRadius: 12, padding: 16 }}>
+        <section style={{ border: '1px solid var(--border)', borderRadius: 12, padding: 16 }}>
           <h3 style={{ marginTop: 0, fontSize: 15 }}>Audio &amp; Countdown</h3>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: 13 }}>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -642,7 +642,7 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
                 disabled={isBusy || !includeMic}
                 value={selectedMicId}
                 onChange={(e) => setSelectedMicId(e.target.value)}
-                style={{ flex: 1, padding: '4px 6px', borderRadius: 6, border: '1px solid #d1d5db' }}
+                style={{ flex: 1, padding: '4px 6px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
               >
                 {mics.length === 0 ? (
                   <option value="">Default Microphone</option>
@@ -661,7 +661,7 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
                 style={{
                   padding: '4px 10px',
                   borderRadius: 6,
-                  border: '1px solid #d1d5db',
+                  border: '1px solid var(--border-strong)',
                   background: muted ? '#fee2e2' : '#fff',
                   color: muted ? '#991b1b' : '#111827',
                   cursor: 'pointer',
@@ -699,7 +699,7 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
                   disabled={isBusy}
                   value={countdownSec}
                   onChange={(e) => setCountdownSec(Number(e.target.value) as CountdownSeconds)}
-                  style={{ padding: '3px 6px', borderRadius: 6, border: '1px solid #d1d5db' }}
+                  style={{ padding: '3px 6px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
                 >
                   <option value={0}>Off</option>
                   <option value={3}>3s</option>
@@ -718,8 +718,8 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
           alignItems: 'center',
           padding: 16,
           borderRadius: 12,
-          background: '#f9fafb',
-          border: '1px solid #e5e7eb',
+          background: 'var(--bg-subtle)',
+          border: '1px solid var(--border)',
         }}
       >
         <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
@@ -759,7 +759,7 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
               <strong style={{ fontSize: 18, fontVariantNumeric: 'tabular-nums' }}>
                 {formatTimer(elapsedMs)}
               </strong>
-              <span style={{ fontSize: 12, color: '#6b7280' }}>
+              <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
                 Segment {segmentIndex + 1}
               </span>
               {phase === 'recording' ? (
@@ -781,8 +781,8 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
                   padding: '8px 16px',
                   borderRadius: 8,
                   border: 'none',
-                  background: '#111827',
-                  color: '#fff',
+                  background: 'var(--ink)',
+                  color: 'var(--bg-surface)',
                   fontWeight: 600,
                   cursor: 'pointer',
                 }}
@@ -798,7 +798,7 @@ export function RecorderView({ onRecordingSaved }: RecorderViewProps) {
           {phase === 'finalizing' && <strong>Finalizing master MP4 &amp; thumbnail…</strong>}
         </div>
 
-        <span style={{ fontSize: 13, color: '#4b5563' }}>{statusMessage}</span>
+        <span style={{ fontSize: 13, color: 'var(--ink-secondary)' }}>{statusMessage}</span>
       </section>
     </div>
   );

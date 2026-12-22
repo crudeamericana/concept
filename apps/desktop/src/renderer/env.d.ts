@@ -1,8 +1,8 @@
-import type { DesktopApi } from '@freeloom/shared';
+import type { DesktopApi } from '@yarn/shared';
 
 declare global {
   interface Window {
-    freeloom?: DesktopApi;
+    yarn?: DesktopApi;
   }
 }
 

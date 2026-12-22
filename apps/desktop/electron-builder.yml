@@ -1,6 +1,6 @@
-appId: app.freeloom.desktop
-productName: Free Loom
-copyright: Copyright © 2026 Free Loom Contributors
+appId: app.yarn.desktop
+productName: Yarn
+copyright: Copyright © 2026 Yarn Contributors
 
 directories:
   output: release
@@ -11,21 +11,20 @@ files:
   - dist-electron/**
   - package.json
 
-# Optional bundled platform-specific sidecars (LGPL FFmpeg, whisper-cli, llama-cli).
-# Heavy AI model weights are NEVER bundled here; users opt in via the AI Models panel.
-extraResources:
-  - from: resources/bin/${os}-${arch}
-    to: bin/${os}-${arch}
-    filter:
-      - "**/*"
-
 mac:
+  icon: build/icon.png
   category: public.app-category.productivity
   hardenedRuntime: true
   gatekeeperAssess: false
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
-  notarize: true
+  # Enabled dynamically in release.yml when Apple Developer secrets are configured
+  notarize: false
+  extraResources:
+    - from: resources/bin/darwin-${arch}
+      to: bin/darwin-${arch}
+      filter:
+        - "**/*"
   target:
     - target: dmg
       arch:
@@ -36,14 +35,20 @@ mac:
         - arm64
         - x64
   extendInfo:
-    NSCameraUsageDescription: Free Loom uses your camera for the optional draggable webcam bubble during screen recordings.
-    NSMicrophoneUsageDescription: Free Loom uses your microphone to narrate screen recordings.
-    NSScreenCaptureUsageDescription: Free Loom captures your selected display, window, or region locally on your Mac.
+    NSCameraUsageDescription: Yarn uses your camera for the optional draggable webcam bubble during screen recordings.
+    NSMicrophoneUsageDescription: Yarn uses your microphone to narrate screen recordings.
+    NSScreenCaptureUsageDescription: Yarn captures your selected display, window, or region locally on your Mac.
 
 dmg:
   sign: false
 
 win:
+  icon: build/icon.png
+  extraResources:
+    - from: resources/bin/win32-${arch}
+      to: bin/win32-${arch}
+      filter:
+        - "**/*"
   target:
     - target: nsis
       arch:

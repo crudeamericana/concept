@@ -1,26 +1,32 @@
-name = "freeloom-api"
+name = "yarn-api"
 main = "src/index.ts"
-compatibility_date = "2025-03-01"
+compatibility_date = "2026-12-22"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
 
 [vars]
 FREE_EXPIRY_DAYS = "45"
-PUBLIC_WEB_BASE_URL = "https://v.freeloom.example"
-FREE_MEDIA_BASE_URL = "https://free-media.freeloom.example"
-PAID_MEDIA_BASE_URL = "https://paid-media.freeloom.example"
+PUBLIC_WEB_BASE_URL = "https://yarn-web-eu6.pages.dev"
+FREE_MEDIA_BASE_URL = "https://free-media.yarn.example"
+PAID_MEDIA_BASE_URL = "https://paid-media.yarn.example"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "freeloom-db"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_name = "yarn-db"
+database_id = "44ecf9cb-42e6-421a-8ad9-2211d94b6a5d"
 migrations_dir = "migrations"
 
 [[r2_buckets]]
 binding = "FREE_BUCKET"
-bucket_name = "freeloom-free"
+bucket_name = "yarn-free"
 
 [[r2_buckets]]
 binding = "PAID_BUCKET"
-bucket_name = "freeloom-paid"
+bucket_name = "yarn-paid"
 
 [triggers]
 # Daily cleanup of expired free-tier metadata & stale >24h uploading records

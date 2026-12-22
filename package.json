@@ -1,5 +1,5 @@
 {
-  "name": "freeloom-monorepo",
+  "name": "yarn-monorepo",
   "private": true,
   "version": "0.1.0",
   "packageManager": "pnpm@12.21.0",
@@ -7,9 +7,9 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "dev:desktop": "pnpm --filter @freeloom/desktop dev",
-    "dev:api": "pnpm --filter @freeloom/api dev",
-    "dev:web": "pnpm --filter @freeloom/web dev",
+    "dev:desktop": "pnpm --filter @yarn/desktop dev",
+    "dev:api": "pnpm --filter @yarn/api dev",
+    "dev:web": "pnpm --filter @yarn/web dev",
     "build": "pnpm -r --workspace-concurrency=1 build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",

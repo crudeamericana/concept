@@ -14,7 +14,7 @@ import type {
   ShareProgressEvent,
   StorageTier,
   UserAccountInfo,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 import { AiModelManager } from './aiModelManager.js';
 import {
   probeAiRuntimes,
@@ -49,7 +49,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Register custom media scheme for safe local playback with HTTP Range scrubbing
 protocol.registerSchemesAsPrivileged([
   {
-    scheme: 'freeloom-media',
+    scheme: 'yarn-media',
     privileges: {
       standard: true,
       secure: true,
@@ -82,7 +82,7 @@ async function bootstrap(): Promise<void> {
   const shareManager = new ShareManager(libraryDb, deviceAuth, resourcesRoot, fetch, aiModelManager);
 
   // Serve local recordings & thumbnails strictly scoped inside recordingsRoot
-  protocol.handle('freeloom-media', (request) => {
+  protocol.handle('yarn-media', (request) => {
     try {
       const parsed = new URL(request.url);
       const rawPath = parsed.searchParams.get('path');

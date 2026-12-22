@@ -12,7 +12,7 @@ import type {
   RecorderHudState,
   ShareProgressEvent,
   StorageTier,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 
 const desktopApi: DesktopApi = {
   platform: process.platform,
@@ -147,7 +147,7 @@ const desktopApi: DesktopApi = {
     ipcRenderer.invoke('permissions:openSettings', kind),
   checkForUpdates: () => ipcRenderer.invoke('app:checkUpdates'),
 
-  toMediaUrl: (filePath: string) => `freeloom-media://local?path=${encodeURIComponent(filePath)}`,
+  toMediaUrl: (filePath: string) => `yarn-media://local?path=${encodeURIComponent(filePath)}`,
 };
 
-contextBridge.exposeInMainWorld('freeloom', desktopApi);
+contextBridge.exposeInMainWorld('yarn', desktopApi);

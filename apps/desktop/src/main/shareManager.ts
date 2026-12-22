@@ -10,7 +10,7 @@ import {
   type ShareRecordingResult,
   type StorageTier,
   type UploadTarget,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 import type { AiModelManager } from './aiModelManager.js';
 import { readTranscript } from './aiRunner.js';
 import { ByoS3Client } from './byoClient.js';

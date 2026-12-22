@@ -8,7 +8,7 @@ import type {
   LocalRecordingShare,
   ShareStatus,
   StorageTier,
-} from '@freeloom/shared';
+} from '@yarn/shared';
 
 interface RecordingJoinedRow {
   id: string;

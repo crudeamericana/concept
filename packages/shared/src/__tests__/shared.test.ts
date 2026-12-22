@@ -184,7 +184,7 @@ describe('API tier validation & BYO SSRF protection', () => {
   });
 
   it('rejects non-HTTPS, localhost, and private IPs for BYO URLs while allowing 4K public HTTPS', () => {
-    expect(isValidByoPublicUrl('https://videos.example.com/freeloom/abc.mp4')).toBe(true);
+    expect(isValidByoPublicUrl('https://videos.example.com/yarn/abc.mp4')).toBe(true);
     expect(isValidByoPublicUrl('http://videos.example.com/abc.mp4')).toBe(false);
     expect(isValidByoPublicUrl('https://localhost/abc.mp4')).toBe(false);
     expect(isValidByoPublicUrl('https://127.0.0.1/abc.mp4')).toBe(false);

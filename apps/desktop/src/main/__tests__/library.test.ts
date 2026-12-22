@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import { ProjectEdlSchema } from '@freeloom/shared';
+import { ProjectEdlSchema } from '@yarn/shared';
 import { probeFfmpeg, verifyMp4FaststartFile } from '../ffmpeg.js';
 import { LibraryDatabase } from '../libraryDb.js';
 import { RecordingManager } from '../recordingManager.js';
@@ -63,8 +63,8 @@ describe('LibraryDatabase (node:sqlite)', () => {
         shareId: 'abc1234567',
         storageTier: 'free',
         status: 'active',
-        shareUrl: 'https://v.freeloom.example/abc1234567',
-        mediaUrl: 'https://free-media.freeloom.example/v/abc1234567/tok.mp4',
+        shareUrl: 'https://v.yarn.example/abc1234567',
+        mediaUrl: 'https://free-media.yarn.example/v/abc1234567/tok.mp4',
         expiresAt: 9_999_999_999_999,
         uploadedAt: 3000,
       });
@@ -86,7 +86,7 @@ describe('RecordingManager (multi-segment pause/resume & crash recovery)', () =>
       return;
     }
 
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'freeloom-phase1-'));
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'yarn-phase1-'));
     const db = new LibraryDatabase(path.join(tmpRoot, 'library.sqlite'));
     const manager = new RecordingManager(path.join(tmpRoot, 'recordings'), db);
 

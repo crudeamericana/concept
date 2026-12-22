@@ -1,5 +1,5 @@
 import { desktopCapturer, session } from 'electron';
-import type { CaptureSource } from '@freeloom/shared';
+import type { CaptureSource } from '@yarn/shared';
 
 interface ActiveCaptureSelection {
   sourceId: string | null;

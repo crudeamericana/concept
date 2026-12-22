@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { CaptureRegion } from '@freeloom/shared';
+import type { CaptureRegion } from '@yarn/shared';
 
 interface Point {
   x: number;
@@ -18,7 +18,7 @@ export function RegionSelectorView() {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        void window.freeloom?.submitRegionSelection(null);
+        void window.yarn?.submitRegionSelection(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -43,7 +43,7 @@ export function RegionSelectorView() {
       width: Math.max(0.05, Math.min(1, rect.width / window.innerWidth)),
       height: Math.max(0.05, Math.min(1, rect.height / window.innerHeight)),
     };
-    void window.freeloom?.submitRegionSelection(region);
+    void window.yarn?.submitRegionSelection(region);
   }
 
   return (
@@ -88,7 +88,7 @@ export function RegionSelectorView() {
         <button
           type="button"
           data-region-action="cancel"
-          onClick={() => void window.freeloom?.submitRegionSelection(null)}
+          onClick={() => void window.yarn?.submitRegionSelection(null)}
           style={{
             background: 'rgba(255,255,255,0.16)',
             color: '#fff',
@@ -140,7 +140,7 @@ export function RegionSelectorView() {
                 data-region-action="confirm"
                 onClick={confirmSelection}
                 style={{
-                  background: '#2563eb',
+                  background: '#C88A16',
                   color: '#fff',
                   border: 'none',
                   borderRadius: 6,
