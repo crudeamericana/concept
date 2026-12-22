@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   DesktopSettings,
   FfmpegCapabilities,
+  GuideDocument,
   LocalRecording,
   RecoverableSession,
   ShareProgressEvent,
@@ -10,12 +11,14 @@ import type {
 } from '@yarn/shared';
 import { AiModelsView } from './AiModelsView.js';
 import { EditorView } from './EditorView.js';
+import { GuideEditorView } from './GuideEditorView.js';
+import { GuidesView } from './GuidesView.js';
 import { LibraryView, type ShareModalData } from './LibraryView.js';
 import { RecorderView } from './RecorderView.js';
 import { StorageBillingView } from './StorageBillingView.js';
 import { YarnIcon } from './YarnIcon.js';
 
-type ActiveTab = 'record' | 'library' | 'editor' | 'ai' | 'storage';
+type ActiveTab = 'record' | 'guides' | 'guide-editor' | 'library' | 'editor' | 'ai' | 'storage';
 
 export function App() {
   const api = window.yarn;
@@ -23,6 +26,8 @@ export function App() {
   const [ffmpegCaps, setFfmpegCaps] = useState<FfmpegCapabilities | null>(null);
   const [recordings, setRecordings] = useState<LocalRecording[]>([]);
   const [totalRecordingCount, setTotalRecordingCount] = useState<number>(0);
+  const [guideCount, setGuideCount] = useState<number>(0);
+  const [editingGuide, setEditingGuide] = useState<{ doc: GuideDocument; dir: string } | null>(null);
   const [recoverable, setRecoverable] = useState<RecoverableSession[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editingRecording, setEditingRecording] = useState<LocalRecording | null>(null);
@@ -92,6 +97,7 @@ export function App() {
   useEffect(() => {
     if (!api) return;
     void api.probeFfmpeg().then(setFfmpegCaps);
+    void api.guides?.list().then((list) => setGuideCount(list.length)).catch(() => null);
     void api.getSettings().then((s) => {
       setSettings(s);
       setDraftApiUrl(s.apiBaseUrl);
@@ -146,6 +152,14 @@ export function App() {
               onClick={() => requestTabChange('record')}
             >
               Record{recordingActive ? ' ●' : ''}
+            </button>
+            <button
+              type="button"
+              className="yarn-tab"
+              aria-current={tab === 'guides' || tab === 'guide-editor' ? 'page' : undefined}
+              onClick={() => requestTabChange('guides')}
+            >
+              Guides ({guideCount})
             </button>
             <button
               type="button"
@@ -389,6 +403,34 @@ export function App() {
         />
       </div>
 
+      {tab === 'guides' && (
+        <GuidesView
+          onGuideListChanged={setGuideCount}
+          onOpenGuide={async (doc) => {
+            if (!api) return;
+            const list = await api.guides.list();
+            setGuideCount(list.length);
+            const meta = list.find((g) => g.id === doc.id);
+            setEditingGuide({ doc, dir: meta?.localDir ?? '' });
+            setTab('guide-editor');
+          }}
+        />
+      )}
+      {tab === 'guide-editor' && editingGuide && (
+        <GuideEditorView
+          initialGuide={editingGuide.doc}
+          guideDir={editingGuide.dir}
+          onBack={() => {
+            if (api) {
+              void api.guides.list().then((l) => setGuideCount(l.length)).catch(() => null);
+            }
+            setTab('guides');
+          }}
+          onSaved={(savedDoc) => {
+            setEditingGuide((prev) => (prev ? { ...prev, doc: savedDoc } : null));
+          }}
+        />
+      )}
       {tab === 'ai' && <AiModelsView />}
       {tab === 'storage' && <StorageBillingView onStatusChanged={refreshStorageStatus} />}
       {tab === 'editor' && editingRecording && (

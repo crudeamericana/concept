@@ -3,7 +3,8 @@ import { mkdir, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { app, clipboard, ipcMain, protocol, safeStorage, shell } from 'electron';
+import { writeFile } from 'node:fs/promises';
+import { app, BrowserWindow, clipboard, ipcMain, protocol, safeStorage, shell } from 'electron';
 import {
   ByoConfigInputSchema,
   type AiModelDownloadProgress,
@@ -12,6 +13,9 @@ import {
   type CaptureRegion,
   type DesktopSettings,
   type FinalizeRecordingInput,
+  type GuideDocument,
+  type GuideExportFormat,
+  type GuideStartOptions,
   type HudAction,
   type ProjectEdl,
   type RecorderHudState,
@@ -20,6 +24,9 @@ import {
   type UserAccountInfo,
 } from '@yarn/shared';
 import { AiModelManager } from './aiModelManager.js';
+import { exportGuideDocument } from './guideExport.js';
+import { GuideHelperClient } from './guideHelper.js';
+import { GuideManager } from './guideManager.js';
 import {
   probeAiRuntimes,
   readTranscript,
@@ -70,6 +77,7 @@ const ALLOWED_MEDIA_MIME: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.png': 'image/png',
+  '.webp': 'image/webp',
 };
 
 async function extractJsonError(res: Response): Promise<string> {
@@ -84,9 +92,10 @@ async function extractJsonError(res: Response): Promise<string> {
   return raw.trim() || res.statusText;
 }
 
-async function resolveSafeMediaPath(rawPath: string, recordingsRoot: string): Promise<string | null> {
-  await mkdir(recordingsRoot, { recursive: true });
-  const realRoot = await realpath(recordingsRoot);
+async function resolveSafeMediaPath(
+  rawPath: string,
+  allowedRoots: string[]
+): Promise<string | null> {
   let realTarget: string;
   try {
     realTarget = await realpath(rawPath);
@@ -94,11 +103,15 @@ async function resolveSafeMediaPath(rawPath: string, recordingsRoot: string): Pr
     return null;
   }
 
-  const rel = path.relative(realRoot, realTarget);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-    return null;
+  for (const root of allowedRoots) {
+    await mkdir(root, { recursive: true });
+    const realRoot = await realpath(root);
+    const rel = path.relative(realRoot, realTarget);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      return realTarget;
+    }
   }
-  return realTarget;
+  return null;
 }
 
 function parseSingleByteRange(
@@ -135,7 +148,10 @@ function parseSingleByteRange(
   return { start, end: Math.min(end, totalSize - 1) };
 }
 
-async function handleYarnMediaRequest(request: Request, recordingsRoot: string): Promise<Response> {
+async function handleYarnMediaRequest(
+  request: Request,
+  allowedRoots: string[]
+): Promise<Response> {
   try {
     const method = request.method.toUpperCase();
     if (method !== 'GET' && method !== 'HEAD') {
@@ -154,13 +170,15 @@ async function handleYarnMediaRequest(request: Request, recordingsRoot: string):
       return new Response('Forbidden', { status: 403 });
     }
 
-    const realTarget = await resolveSafeMediaPath(rawPath, recordingsRoot);
+    const realTarget = await resolveSafeMediaPath(rawPath, allowedRoots);
     if (!realTarget) {
-      // Distinguish nonexistent file inside root (404) from traversal attempt (403)
-      const resolvedRoot = path.resolve(recordingsRoot);
+      // Distinguish nonexistent file inside an allowed root (404) from traversal attempt (403)
       const resolvedTarget = path.resolve(rawPath);
-      const rel = path.relative(resolvedRoot, resolvedTarget);
-      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !existsSync(resolvedTarget)) {
+      const insideAnyRoot = allowedRoots.some((root) => {
+        const rel = path.relative(path.resolve(root), resolvedTarget);
+        return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+      });
+      if (insideAnyRoot && !existsSync(resolvedTarget)) {
         return new Response('Not Found', { status: 404 });
       }
       return new Response('Forbidden', { status: 403 });
@@ -228,6 +246,7 @@ async function bootstrap(): Promise<void> {
 
   const userDataDir = app.getPath('userData');
   const recordingsRoot = path.join(userDataDir, 'recordings');
+  const guidesRoot = path.join(userDataDir, 'guides');
   const resourcesRoot = app.isPackaged ? process.resourcesPath : path.join(__dirname, '../../resources');
 
   const libraryDb = new LibraryDatabase(path.join(userDataDir, 'library.sqlite'));
@@ -236,8 +255,23 @@ async function bootstrap(): Promise<void> {
   const recordingManager = new RecordingManager(recordingsRoot, libraryDb, resourcesRoot);
   const shareManager = new ShareManager(libraryDb, deviceAuth, resourcesRoot, fetch, aiModelManager);
 
-  // Serve local recordings & thumbnails strictly scoped inside recordingsRoot with HTTP 206 Range streaming
-  protocol.handle('yarn-media', (request) => handleYarnMediaRequest(request, recordingsRoot));
+  const guideHelper = new GuideHelperClient({ resourcesRoot });
+  const guideManager = new GuideManager({
+    guidesRoot,
+    libraryDb,
+    helper: guideHelper,
+    onStateChanged: (state) => {
+      const mainWin = windowManager.getMainWindow();
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('guides:captureState', state);
+      }
+    },
+  });
+
+  // Serve local recordings, thumbnails, and guide screenshots strictly scoped inside allowed roots
+  protocol.handle('yarn-media', (request) =>
+    handleYarnMediaRequest(request, [recordingsRoot, guidesRoot])
+  );
 
   const devServerUrl = !app.isPackaged ? (process.env.VITE_DEV_SERVER_URL ?? null) : null;
   const rendererDistHtml = path.join(__dirname, '../../dist/index.html');
@@ -640,11 +674,71 @@ async function bootstrap(): Promise<void> {
   );
   ipcMain.handle('app:checkUpdates', () => checkForAppUpdate(app.getVersion()));
 
+  // Guide Mode (local-first step-by-step SOP capture & export)
+  ipcMain.handle('guides:getPermissions', () => guideManager.getPermissions());
+  ipcMain.handle(
+    'guides:openPermissionSettings',
+    (_evt, kind: 'screen' | 'accessibility' | 'input') =>
+      guideManager.openPermissionSettings(kind)
+  );
+  ipcMain.handle('guides:startCapture', (_evt, options?: GuideStartOptions) =>
+    guideManager.startCapture(options)
+  );
+  ipcMain.handle('guides:pauseCapture', () => guideManager.pauseCapture());
+  ipcMain.handle('guides:resumeCapture', () => guideManager.resumeCapture());
+  ipcMain.handle('guides:addManualStep', () => guideManager.addManualStep());
+  ipcMain.handle('guides:stopCapture', () => guideManager.stopCapture());
+  ipcMain.handle('guides:getCaptureState', () => guideManager.getCaptureState());
+  ipcMain.handle('guides:list', (_evt, search?: string) => guideManager.list(search));
+  ipcMain.handle('guides:get', (_evt, id: string) => guideManager.get(id));
+  ipcMain.handle('guides:createBlank', (_evt, title?: string) => guideManager.createBlank(title));
+  ipcMain.handle('guides:save', (_evt, doc: GuideDocument) => guideManager.save(doc));
+  ipcMain.handle('guides:delete', (_evt, id: string) => guideManager.delete(id));
+  ipcMain.handle('guides:reveal', (_evt, id: string) => {
+    const dir = guideManager.getGuideDir(id);
+    if (existsSync(dir)) {
+      shell.showItemInFolder(path.join(dir, 'guide.json'));
+    }
+  });
+  ipcMain.handle('guides:export', async (_evt, id: string, format: GuideExportFormat) => {
+    const guide = await guideManager.get(id);
+    if (!guide) throw new Error(`Guide not found: ${id}`);
+    const guideDir = guideManager.getGuideDir(id);
+    return exportGuideDocument({
+      guide,
+      guideDir,
+      format,
+      resourcesRoot,
+      renderPdfFromHtml: async (html, outputPath) => {
+        const win = new BrowserWindow({
+          show: false,
+          webPreferences: {
+            sandbox: true,
+            javascript: false,
+            nodeIntegration: false,
+            contextIsolation: true,
+          },
+        });
+        try {
+          await win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+          const pdfBytes = await win.webContents.printToPDF({
+            printBackground: true,
+            pageSize: 'Letter',
+          });
+          await writeFile(outputPath, pdfBytes);
+        } finally {
+          if (!win.isDestroyed()) win.destroy();
+        }
+      },
+    });
+  });
+
   app.on('activate', () => {
     windowManager.createMainWindow();
   });
 
   app.on('will-quit', () => {
+    guideHelper.dispose();
     aiModelManager.abortAllDownloads();
     libraryDb.close();
   });

@@ -7,6 +7,10 @@ import type {
   DesktopApi,
   DesktopSettings,
   FinalizeRecordingInput,
+  GuideCaptureState,
+  GuideDocument,
+  GuideExportFormat,
+  GuideStartOptions,
   HudAction,
   ProjectEdl,
   RecorderHudState,
@@ -152,6 +156,36 @@ const desktopApi: DesktopApi = {
   openPermissionSettings: (kind: 'screen' | 'camera' | 'microphone') =>
     ipcRenderer.invoke('permissions:openSettings', kind),
   checkForUpdates: () => ipcRenderer.invoke('app:checkUpdates'),
+
+  guides: {
+    getPermissions: () => ipcRenderer.invoke('guides:getPermissions'),
+    openPermissionSettings: (kind: 'screen' | 'accessibility' | 'input') =>
+      ipcRenderer.invoke('guides:openPermissionSettings', kind),
+    startCapture: (options?: GuideStartOptions) =>
+      ipcRenderer.invoke('guides:startCapture', options),
+    pauseCapture: () => ipcRenderer.invoke('guides:pauseCapture'),
+    resumeCapture: () => ipcRenderer.invoke('guides:resumeCapture'),
+    addManualStep: () => ipcRenderer.invoke('guides:addManualStep'),
+    stopCapture: () => ipcRenderer.invoke('guides:stopCapture'),
+    getCaptureState: () => ipcRenderer.invoke('guides:getCaptureState'),
+    onCaptureStateChanged: (listener: (state: GuideCaptureState) => void) => {
+      const wrapped = (_event: Electron.IpcRendererEvent, state: GuideCaptureState) => {
+        listener(state);
+      };
+      ipcRenderer.on('guides:captureState', wrapped);
+      return () => {
+        ipcRenderer.removeListener('guides:captureState', wrapped);
+      };
+    },
+    list: (search?: string) => ipcRenderer.invoke('guides:list', search),
+    get: (id: string) => ipcRenderer.invoke('guides:get', id),
+    createBlank: (title?: string) => ipcRenderer.invoke('guides:createBlank', title),
+    save: (doc: GuideDocument) => ipcRenderer.invoke('guides:save', doc),
+    delete: (id: string) => ipcRenderer.invoke('guides:delete', id),
+    reveal: (id: string) => ipcRenderer.invoke('guides:reveal', id),
+    export: (id: string, format: GuideExportFormat) =>
+      ipcRenderer.invoke('guides:export', id, format),
+  },
 
   toMediaUrl: (filePath: string) => `yarn-media://local?path=${encodeURIComponent(filePath)}`,
 };

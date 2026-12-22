@@ -4,11 +4,20 @@ import type { ByoConfigInput, ByoConnectionTestResult, ByoPublicConfig } from '.
 import type { ShareStatus, StorageTier } from './constants.js';
 import type { ProjectEdl } from './edl.js';
 import type { Transcript } from './transcript.js';
+import type {
+  GuideCaptureState,
+  GuideDocument,
+  GuideExportFormat,
+  GuideExportResult,
+  GuidePermissionStatus,
+  GuideStartOptions,
+  LocalGuideSummary,
+} from './guide.js';
 
 export type CaptureMode = 'screen' | 'window' | 'region';
 export type CountdownSeconds = 0 | 3 | 5;
 export type RecorderPhase = 'idle' | 'countdown' | 'recording' | 'paused' | 'finalizing';
-export type HudAction = 'pause' | 'resume' | 'stop' | 'restart' | 'cancel' | 'toggle-mute';
+export type HudAction = 'pause' | 'resume' | 'stop' | 'restart' | 'cancel' | 'toggle-mute' | 'add-step';
 
 export interface CaptureSource {
   id: string;
@@ -42,6 +51,8 @@ export interface RecorderHudState {
   countdownRemaining: number;
   segmentCount: number;
   muted: boolean;
+  hudMode?: 'video' | 'guide';
+  guideStepCount?: number;
 }
 
 export interface LocalRecordingShare {
@@ -250,6 +261,26 @@ export interface DesktopApi {
   requestMediaPermission: (kind: 'camera' | 'microphone') => Promise<boolean>;
   openPermissionSettings: (kind: 'screen' | 'camera' | 'microphone') => Promise<void>;
   checkForUpdates: () => Promise<UpdateCheckResult>;
+
+  // Guide Mode (local-first step-by-step SOP capture & export)
+  guides: {
+    getPermissions: () => Promise<GuidePermissionStatus>;
+    openPermissionSettings: (kind: 'screen' | 'accessibility' | 'input') => Promise<void>;
+    startCapture: (options?: GuideStartOptions) => Promise<GuideCaptureState>;
+    pauseCapture: () => Promise<GuideCaptureState>;
+    resumeCapture: () => Promise<GuideCaptureState>;
+    addManualStep: () => Promise<GuideCaptureState>;
+    stopCapture: () => Promise<GuideDocument | null>;
+    getCaptureState: () => Promise<GuideCaptureState>;
+    onCaptureStateChanged: (listener: (state: GuideCaptureState) => void) => () => void;
+    list: (search?: string) => Promise<LocalGuideSummary[]>;
+    get: (id: string) => Promise<GuideDocument | null>;
+    createBlank: (title?: string) => Promise<GuideDocument>;
+    save: (doc: GuideDocument) => Promise<LocalGuideSummary>;
+    delete: (id: string) => Promise<boolean>;
+    reveal: (id: string) => Promise<void>;
+    export: (id: string, format: GuideExportFormat) => Promise<GuideExportResult>;
+  };
 
   toMediaUrl: (filePath: string) => string;
 }

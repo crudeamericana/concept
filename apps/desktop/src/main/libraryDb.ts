@@ -3,12 +3,61 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   AiModelKind,
+  GuideShareInfo,
   InstalledAiModel,
+  LocalGuideSummary,
   LocalRecording,
   LocalRecordingShare,
   ShareStatus,
   StorageTier,
 } from '@yarn/shared';
+
+interface GuideJoinedRow {
+  id: string;
+  title: string;
+  summary: string;
+  created_at: number;
+  updated_at: number;
+  step_count: number;
+  redaction_count: number;
+  local_dir: string;
+  thumbnail_path: string | null;
+  linked_recording_id: string | null;
+  share_id: string | null;
+  share_tier: string | null;
+  share_status: string | null;
+  share_url: string | null;
+  share_expires_at: number | null;
+  share_uploaded_at: number | null;
+}
+
+function mapGuideRow(row: GuideJoinedRow): LocalGuideSummary {
+  const share: GuideShareInfo | null =
+    row.share_id && row.share_tier && row.share_status && row.share_url
+      ? {
+          shareId: row.share_id,
+          storageTier: row.share_tier as StorageTier,
+          status: row.share_status as ShareStatus,
+          shareUrl: row.share_url,
+          expiresAt: row.share_expires_at,
+          uploadedAt: row.share_uploaded_at ?? row.created_at,
+        }
+      : null;
+
+  return {
+    id: row.id,
+    title: row.title,
+    summary: row.summary,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    stepCount: row.step_count,
+    redactionCount: row.redaction_count,
+    localDir: row.local_dir,
+    thumbnailPath: row.thumbnail_path,
+    linkedRecordingId: row.linked_recording_id,
+    share,
+  };
+}
 
 interface RecordingJoinedRow {
   id: string;
@@ -156,6 +205,32 @@ export class LibraryDatabase {
         local_path TEXT NOT NULL,
         size_bytes INTEGER NOT NULL,
         installed_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS guides (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        redaction_count INTEGER NOT NULL DEFAULT 0,
+        local_dir TEXT NOT NULL,
+        thumbnail_path TEXT,
+        linked_recording_id TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_guides_updated_at ON guides(updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS guide_shares (
+        guide_id TEXT PRIMARY KEY REFERENCES guides(id) ON DELETE CASCADE,
+        share_id TEXT NOT NULL,
+        storage_tier TEXT NOT NULL,
+        status TEXT NOT NULL,
+        share_url TEXT NOT NULL,
+        expires_at INTEGER,
+        uploaded_at INTEGER NOT NULL,
+        remote_prefix TEXT
       );
     `);
   }
@@ -383,6 +458,145 @@ export class LibraryDatabase {
     if (!existing) return false;
     this.db.prepare('DELETE FROM ai_models WHERE model_id = ?').run(modelId);
     return true;
+  }
+
+  upsertGuide(guide: {
+    id: string;
+    title: string;
+    summary: string;
+    createdAt: number;
+    updatedAt: number;
+    stepCount: number;
+    redactionCount: number;
+    localDir: string;
+    thumbnailPath: string | null;
+    linkedRecordingId?: string | null;
+  }): LocalGuideSummary {
+    this.db
+      .prepare(`
+        INSERT INTO guides (
+          id, title, summary, created_at, updated_at,
+          step_count, redaction_count, local_dir, thumbnail_path, linked_recording_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          title = excluded.title,
+          summary = excluded.summary,
+          updated_at = excluded.updated_at,
+          step_count = excluded.step_count,
+          redaction_count = excluded.redaction_count,
+          local_dir = excluded.local_dir,
+          thumbnail_path = excluded.thumbnail_path,
+          linked_recording_id = excluded.linked_recording_id
+      `)
+      .run(
+        guide.id,
+        guide.title,
+        guide.summary,
+        guide.createdAt,
+        guide.updatedAt,
+        guide.stepCount,
+        guide.redactionCount,
+        guide.localDir,
+        guide.thumbnailPath,
+        guide.linkedRecordingId ?? null
+      );
+
+    const saved = this.getGuideById(guide.id);
+    if (!saved) {
+      throw new Error(`Failed to reload saved guide ${guide.id}`);
+    }
+    return saved;
+  }
+
+  getGuideById(id: string): LocalGuideSummary | null {
+    const row = this.db
+      .prepare(`
+        SELECT g.*,
+               s.share_id,
+               s.storage_tier AS share_tier,
+               s.status AS share_status,
+               s.share_url,
+               s.expires_at AS share_expires_at,
+               s.uploaded_at AS share_uploaded_at
+        FROM guides g
+        LEFT JOIN guide_shares s ON s.guide_id = g.id
+        WHERE g.id = ?
+      `)
+      .get(id) as GuideJoinedRow | undefined;
+
+    return row ? mapGuideRow(row) : null;
+  }
+
+  listGuides(search?: string): LocalGuideSummary[] {
+    const trimmed = search?.trim();
+    const baseSql = `
+      SELECT g.*,
+             s.share_id,
+             s.storage_tier AS share_tier,
+             s.status AS share_status,
+             s.share_url,
+             s.expires_at AS share_expires_at,
+             s.uploaded_at AS share_uploaded_at
+      FROM guides g
+      LEFT JOIN guide_shares s ON s.guide_id = g.id
+    `;
+
+    const rows = trimmed
+      ? (this.db
+          .prepare(
+            `${baseSql} WHERE lower(g.title) LIKE ? OR lower(g.summary) LIKE ? ORDER BY g.updated_at DESC`
+          )
+          .all(`%${trimmed.toLowerCase()}%`, `%${trimmed.toLowerCase()}%`) as unknown as GuideJoinedRow[])
+      : (this.db
+          .prepare(`${baseSql} ORDER BY g.updated_at DESC`)
+          .all() as unknown as GuideJoinedRow[]);
+
+    return rows.map(mapGuideRow);
+  }
+
+  deleteGuide(id: string): LocalGuideSummary | null {
+    const existing = this.getGuideById(id);
+    if (!existing) return null;
+    this.db.prepare('DELETE FROM guides WHERE id = ?').run(id);
+    return existing;
+  }
+
+  upsertGuideShare(
+    guideId: string,
+    share: GuideShareInfo & { remotePrefix?: string | null }
+  ): LocalGuideSummary | null {
+    const existing = this.getGuideById(guideId);
+    if (!existing) return null;
+    this.db
+      .prepare(`
+        INSERT INTO guide_shares (
+          guide_id, share_id, storage_tier, status, share_url, expires_at, uploaded_at, remote_prefix
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(guide_id) DO UPDATE SET
+          share_id = excluded.share_id,
+          storage_tier = excluded.storage_tier,
+          status = excluded.status,
+          share_url = excluded.share_url,
+          expires_at = excluded.expires_at,
+          uploaded_at = excluded.uploaded_at,
+          remote_prefix = excluded.remote_prefix
+      `)
+      .run(
+        guideId,
+        share.shareId,
+        share.storageTier,
+        share.status,
+        share.shareUrl,
+        share.expiresAt,
+        share.uploadedAt,
+        share.remotePrefix ?? null
+      );
+    return this.getGuideById(guideId);
+  }
+
+  deleteGuideShare(guideId: string): LocalGuideSummary | null {
+    this.db.prepare('DELETE FROM guide_shares WHERE guide_id = ?').run(guideId);
+    return this.getGuideById(guideId);
   }
 
   close(): void {
