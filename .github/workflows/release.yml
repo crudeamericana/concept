@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, windows-latest]
+        os: [macos-latest, windows-latest]
 
     steps:
       - name: Checkout
@@ -40,7 +40,7 @@ jobs:
         run: pnpm --filter @yarn/shared build && pnpm --filter @yarn/desktop typecheck
 
       - name: Bundle macOS FFmpeg sidecars (arm64 + x64)
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-latest'
         working-directory: apps/desktop
         run: node scripts/fetch-ffmpeg.mjs darwin-arm64 darwin-x64
 
@@ -50,7 +50,7 @@ jobs:
         run: node scripts/fetch-ffmpeg.mjs win32-x64
 
       - name: Package macOS Installer (.dmg + .zip)
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-latest'
         working-directory: apps/desktop
         shell: bash
         env:
