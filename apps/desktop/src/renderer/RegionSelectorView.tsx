@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { CaptureRegion } from '@yarn/shared';
 
 interface Point {
@@ -11,20 +11,6 @@ export function RegionSelectorView() {
   const [current, setCurrent] = useState<Point | null>(null);
   const [dragging, setDragging] = useState(false);
 
-  useEffect(() => {
-    document.body.style.margin = '0';
-    document.body.style.background = 'transparent';
-    document.body.style.overflow = 'hidden';
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        void window.yarn?.submitRegionSelection(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
-
   const rect =
     start && current
       ? {
@@ -35,7 +21,7 @@ export function RegionSelectorView() {
         }
       : null;
 
-  function confirmSelection() {
+  const confirmSelection = useCallback(() => {
     if (!rect || rect.width < 40 || rect.height < 40) return;
     const region: CaptureRegion = {
       x: Math.max(0, Math.min(1, rect.left / window.innerWidth)),
@@ -44,12 +30,36 @@ export function RegionSelectorView() {
       height: Math.max(0.05, Math.min(1, rect.height / window.innerHeight)),
     };
     void window.yarn?.submitRegionSelection(region);
-  }
+  }, [rect]);
+
+  useEffect(() => {
+    document.body.style.margin = '0';
+    document.body.style.background = 'transparent';
+    document.body.style.overflow = 'hidden';
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        void window.yarn?.submitRegionSelection(null);
+      } else if (e.key === 'Enter' && !dragging) {
+        confirmSelection();
+      }
+    };
+    const onMouseUp = () => setDragging(false);
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, [confirmSelection, dragging]);
+
+  const placeBarInside = rect ? rect.top + rect.height > window.innerHeight - 56 : false;
 
   return (
     <div
       onMouseDown={(e) => {
-        if ((e.target as HTMLElement).dataset.regionAction) return;
+        if ((e.target as HTMLElement).closest('[data-region-ui]')) return;
         setStart({ x: e.clientX, y: e.clientY });
         setCurrent({ x: e.clientX, y: e.clientY });
         setDragging(true);
@@ -58,40 +68,41 @@ export function RegionSelectorView() {
         if (!dragging) return;
         setCurrent({ x: e.clientX, y: e.clientY });
       }}
-      onMouseUp={() => setDragging(false)}
       style={{
         position: 'fixed',
         inset: 0,
-        background: 'rgba(15, 23, 42, 0.35)',
+        background: 'rgba(28, 28, 30, 0.36)',
         cursor: 'crosshair',
         userSelect: 'none',
-        fontFamily: 'system-ui, sans-serif',
+        fontFamily: 'var(--font-sans)',
       }}
     >
       <div
+        data-region-ui="toolbar"
         style={{
           position: 'fixed',
           top: 20,
           left: '50%',
           transform: 'translateX(-50%)',
-          background: 'rgba(17, 24, 39, 0.92)',
-          color: '#fff',
+          background: 'rgba(28, 28, 30, 0.94)',
+          color: '#F4F3EF',
           padding: '8px 16px',
           borderRadius: 999,
           fontSize: 13,
           display: 'flex',
           gap: 12,
           alignItems: 'center',
+          border: '1px solid rgba(255,255,255,0.14)',
         }}
       >
-        <span>Drag to select capture region (Esc to cancel)</span>
+        <span>Drag to select capture region (Enter to confirm, Esc to cancel)</span>
         <button
           type="button"
-          data-region-action="cancel"
+          data-region-ui="cancel"
           onClick={() => void window.yarn?.submitRegionSelection(null)}
           style={{
             background: 'rgba(255,255,255,0.16)',
-            color: '#fff',
+            color: '#FFFFFF',
             border: 'none',
             borderRadius: 6,
             padding: '4px 10px',
@@ -110,25 +121,27 @@ export function RegionSelectorView() {
             top: rect.top,
             width: rect.width,
             height: rect.height,
-            border: '2px solid #38bdf8',
-            background: 'rgba(56, 189, 248, 0.12)',
+            border: '2px solid #E0A422',
+            background: 'rgba(224, 164, 34, 0.14)',
             boxSizing: 'border-box',
           }}
         >
           <div
+            data-region-ui="confirm-bar"
             style={{
               position: 'absolute',
-              bottom: -40,
-              left: 0,
+              bottom: placeBarInside ? 8 : -44,
+              left: placeBarInside ? 8 : 0,
               display: 'flex',
               gap: 8,
               alignItems: 'center',
-              background: 'rgba(17, 24, 39, 0.95)',
-              color: '#fff',
+              background: 'rgba(28, 28, 30, 0.96)',
+              color: '#F4F3EF',
               padding: '5px 10px',
               borderRadius: 8,
               fontSize: 12,
               whiteSpace: 'nowrap',
+              border: '1px solid rgba(255,255,255,0.14)',
             }}
           >
             <span>
@@ -137,11 +150,11 @@ export function RegionSelectorView() {
             {!dragging && rect.width >= 40 && rect.height >= 40 && (
               <button
                 type="button"
-                data-region-action="confirm"
+                data-region-ui="confirm"
                 onClick={confirmSelection}
                 style={{
-                  background: '#C88A16',
-                  color: '#fff',
+                  background: '#E0A422',
+                  color: '#1C1C1E',
                   border: 'none',
                   borderRadius: 6,
                   padding: '4px 10px',

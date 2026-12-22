@@ -112,6 +112,8 @@ export interface SpikeExportResult {
   encoderUsed: string;
   sizeBytes: number;
   durationMs: number;
+  width?: number;
+  height?: number;
   faststartVerified: boolean;
   elapsedMs: number;
 }

@@ -11,11 +11,11 @@ import { concatenateSegmentsToMasterMp4, extractThumbnailJpg } from './ffmpeg.js
 import type { LibraryDatabase } from './libraryDb.js';
 
 function sanitizeSessionId(sessionId: string): string {
-  const safe = sessionId.replace(/[^A-Za-z0-9_-]/g, '');
-  if (!safe || safe.length > 80) {
+  const trimmed = sessionId.trim();
+  if (!/^[A-Za-z0-9_-]{1,80}$/.test(trimmed)) {
     throw new Error('Invalid recording sessionId');
   }
-  return safe;
+  return trimmed;
 }
 
 function defaultRecordingTitle(timestampMs: number, recovered = false): string {
@@ -25,7 +25,16 @@ function defaultRecordingTitle(timestampMs: number, recovered = false): string {
   return recovered ? `Recovered Recording — ${stamp}` : `Recording — ${stamp}`;
 }
 
+function segmentOrderKey(fileName: string): number {
+  const match = /^segment-(\d+)\./i.exec(fileName);
+  return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER;
+}
+
 export class RecordingManager {
+  private readonly writeQueues = new Map<string, Promise<void>>();
+  private readonly activeSessions = new Set<string>();
+  private readonly finalizingSessions = new Map<string, Promise<LocalRecording>>();
+
   constructor(
     private readonly recordingsRoot: string,
     private readonly db: LibraryDatabase,
@@ -52,9 +61,16 @@ export class RecordingManager {
     };
   }
 
+  private async drainSessionWrites(safeId: string): Promise<void> {
+    const pending = this.writeQueues.get(safeId);
+    if (pending) {
+      await pending.catch(() => undefined);
+    }
+  }
+
   /**
    * Appends a chunk to a specific recording segment file (`raw/segment-000.webm`, etc.).
-   * Pausing finalizes segment N and resuming writes to segment N+1 for crash safety.
+   * Serialized per session to preserve exact WebM cluster byte ordering across concurrent IPC calls.
    */
   async appendSegmentChunk(
     sessionId: string,
@@ -62,12 +78,38 @@ export class RecordingManager {
     data: Uint8Array,
     extension: 'webm' | 'mkv' = 'webm'
   ): Promise<string> {
-    const { rawDir } = this.getSessionPaths(sessionId);
-    await mkdir(rawDir, { recursive: true });
-    const padded = String(Math.max(0, Math.floor(segmentIndex))).padStart(3, '0');
+    if (!Number.isInteger(segmentIndex) || segmentIndex < 0) {
+      throw new Error('Invalid segmentIndex');
+    }
+    const { safeId, rawDir } = this.getSessionPaths(sessionId);
+    const padded = String(segmentIndex).padStart(3, '0');
     const segPath = path.join(rawDir, `segment-${padded}.${extension}`);
-    await appendFile(segPath, Buffer.from(data));
-    return segPath;
+    const payload = Buffer.from(data);
+
+    if (payload.byteLength > 0) {
+      this.activeSessions.add(safeId);
+    }
+    const prev = this.writeQueues.get(safeId) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(async () => {
+        await mkdir(rawDir, { recursive: true });
+        await appendFile(segPath, payload);
+      });
+
+    this.writeQueues.set(safeId, run);
+    try {
+      await run;
+      return segPath;
+    } finally {
+      if (this.writeQueues.get(safeId) === run) {
+        this.writeQueues.delete(safeId);
+      }
+    }
+  }
+
+  clearActiveSessions(): void {
+    this.activeSessions.clear();
   }
 
   private async listRawSegmentFiles(rawDir: string): Promise<string[]> {
@@ -80,7 +122,10 @@ export class RecordingManager {
 
     const candidates = entries
       .filter((name) => /^segment-\d+\.(webm|mkv|mp4)$/i.test(name) || name === 'capture.webm')
-      .sort();
+      .sort((a, b) => {
+        const diff = segmentOrderKey(a) - segmentOrderKey(b);
+        return diff !== 0 ? diff : a.localeCompare(b);
+      });
 
     const nonEmpty: string[] = [];
     for (const name of candidates) {
@@ -104,57 +149,92 @@ export class RecordingManager {
     const { safeId, sessionDir, rawDir, masterPath, thumbnailPath, projectJsonPath } =
       this.getSessionPaths(input.sessionId);
 
-    const segments = await this.listRawSegmentFiles(rawDir);
-    if (segments.length === 0) {
-      throw new Error(`No recorded segments found for session ${safeId}`);
+    const inFlight = this.finalizingSessions.get(safeId);
+    if (inFlight) return inFlight;
+
+    const work = (async () => {
+      await this.drainSessionWrites(safeId);
+
+      const segments = await this.listRawSegmentFiles(rawDir);
+      if (segments.length === 0) {
+        throw new Error(`No recorded segments found for session ${safeId}`);
+      }
+
+      let concatRes;
+      try {
+        concatRes = await concatenateSegmentsToMasterMp4(
+          segments,
+          masterPath,
+          this.resourcesRoot
+        );
+      } catch (err) {
+        // On crash recovery, if the trailing segment was truncated mid-write, salvage intact earlier segments
+        if (options?.recovered && segments.length > 1) {
+          concatRes = await concatenateSegmentsToMasterMp4(
+            segments.slice(0, -1),
+            masterPath,
+            this.resourcesRoot
+          );
+        } else {
+          throw err;
+        }
+      }
+
+      const hasThumb = await extractThumbnailJpg(masterPath, thumbnailPath, this.resourcesRoot);
+      const now = Date.now();
+      const durationMs = Math.max(100, concatRes.info.durationMs || input.durationMs);
+      const width = concatRes.info.width || input.width || 1280;
+      const height = concatRes.info.height || input.height || 720;
+      const fps = concatRes.info.fps || input.fps || 30;
+
+      // Persist initial non-destructive EDL (project.json)
+      const initialEdl: ProjectEdl = {
+        version: 1,
+        speed: 1,
+        audioCleanup: false,
+        keepSegments: [{ startMs: 0, endMs: durationMs }],
+      };
+      const edlJson = JSON.stringify(initialEdl, null, 2);
+      await writeFile(projectJsonPath, edlJson, 'utf8');
+      const edlHash = createHash('sha256').update(edlJson).digest('hex').slice(0, 16);
+
+      const title = input.title?.trim().slice(0, 160) || defaultRecordingTitle(now, options?.recovered);
+
+      const saved = this.db.insertRecording({
+        id: safeId,
+        title,
+        createdAt: now,
+        updatedAt: now,
+        durationMs,
+        width,
+        height,
+        fps,
+        sizeBytes: concatRes.sizeBytes,
+        localDir: sessionDir,
+        mediaPath: masterPath,
+        thumbnailPath: hasThumb ? thumbnailPath : null,
+        hasTranscript: false,
+        edlHash,
+      });
+
+      // Reclaim raw segment storage now that master.mp4 is finalized and persisted in SQLite
+      await rm(rawDir, { recursive: true, force: true }).catch(() => undefined);
+      return saved;
+    })();
+
+    this.finalizingSessions.set(safeId, work);
+    try {
+      return await work;
+    } finally {
+      this.finalizingSessions.delete(safeId);
+      this.activeSessions.delete(safeId);
     }
-
-    const concatRes = await concatenateSegmentsToMasterMp4(
-      segments,
-      masterPath,
-      this.resourcesRoot
-    );
-
-    const hasThumb = await extractThumbnailJpg(masterPath, thumbnailPath, this.resourcesRoot);
-    const now = Date.now();
-    const durationMs = Math.max(100, concatRes.info.durationMs || input.durationMs);
-    const width = concatRes.info.width || input.width || 1280;
-    const height = concatRes.info.height || input.height || 720;
-    const fps = concatRes.info.fps || input.fps || 30;
-
-    // Persist initial non-destructive EDL (project.json)
-    const initialEdl: ProjectEdl = {
-      version: 1,
-      speed: 1,
-      audioCleanup: false,
-      keepSegments: [{ startMs: 0, endMs: durationMs }],
-    };
-    const edlJson = JSON.stringify(initialEdl, null, 2);
-    await writeFile(projectJsonPath, edlJson, 'utf8');
-    const edlHash = createHash('sha256').update(edlJson).digest('hex').slice(0, 16);
-
-    const title = input.title?.trim() || defaultRecordingTitle(now, options?.recovered);
-
-    return this.db.insertRecording({
-      id: safeId,
-      title,
-      createdAt: now,
-      updatedAt: now,
-      durationMs,
-      width,
-      height,
-      fps,
-      sizeBytes: concatRes.sizeBytes,
-      localDir: sessionDir,
-      mediaPath: masterPath,
-      thumbnailPath: hasThumb ? thumbnailPath : null,
-      hasTranscript: false,
-      edlHash,
-    });
   }
 
   async discardSession(sessionId: string): Promise<void> {
-    const { sessionDir } = this.getSessionPaths(sessionId);
+    const { safeId, sessionDir } = this.getSessionPaths(sessionId);
+    this.activeSessions.delete(safeId);
+    await this.drainSessionWrites(safeId);
     await rm(sessionDir, { recursive: true, force: true });
   }
 
@@ -179,22 +259,35 @@ export class RecordingManager {
 
     const recoverable: RecoverableSession[] = [];
     for (const dirName of entries) {
-      if (this.db.hasRecording(dirName)) continue;
+      if (
+        this.activeSessions.has(dirName) ||
+        this.finalizingSessions.has(dirName) ||
+        this.db.hasRecording(dirName)
+      ) {
+        continue;
+      }
       const rawDir = path.join(this.recordingsRoot, dirName, 'raw');
       const segs = await this.listRawSegmentFiles(rawDir);
       if (segs.length === 0) continue;
 
       let totalSizeBytes = 0;
       let startedAt = Number.MAX_SAFE_INTEGER;
+      let validCount = 0;
       for (const seg of segs) {
-        const info = await stat(seg);
-        totalSizeBytes += info.size;
-        startedAt = Math.min(startedAt, Math.round(info.birthtimeMs || info.mtimeMs));
+        try {
+          const info = await stat(seg);
+          totalSizeBytes += info.size;
+          startedAt = Math.min(startedAt, Math.round(info.birthtimeMs || info.mtimeMs));
+          validCount++;
+        } catch {
+          // Segment disappeared while scanning
+        }
       }
+      if (validCount === 0) continue;
 
       recoverable.push({
         sessionId: dirName,
-        segmentCount: segs.length,
+        segmentCount: validCount,
         totalSizeBytes,
         startedAt: startedAt === Number.MAX_SAFE_INTEGER ? Date.now() : startedAt,
       });

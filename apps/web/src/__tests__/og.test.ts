@@ -15,4 +15,22 @@ describe('OpenGraph edge injector', () => {
     expect(rendered).toContain('property="og:image" content="https://free-media.yarn.example/v/abc/thumb.jpg"');
     expect(rendered).toContain('name="twitter:card" content="summary_large_image"');
   });
+
+  it('prevents String.prototype.replace $&/$`/$\' injection and rejects non-HTTPS thumbnail URLs', () => {
+    const template = `<!doctype html><html><head><title>Yarn Viewer</title><!-- OG_META_PLACEHOLDER --></head><body>OK</body></html>`;
+    const rendered = injectOgMeta(template, {
+      title: "Price $100 $& $' $$ test",
+      description: "Desc $' $`",
+      thumbnailUrl: 'javascript:alert(1)',
+      url: 'https://v.yarn.example/abc1234567',
+    });
+
+    expect(rendered).toContain('<title>Price $100 $&amp; $&#39; $$ test</title>');
+    expect(rendered).toContain('content="Desc $&#39; $`"');
+    expect(rendered).not.toContain('OG_META_PLACEHOLDER');
+    expect(rendered).not.toContain('javascript:');
+    expect(rendered).not.toContain('property="og:image"');
+    expect(rendered).toContain('<body>OK</body>');
+  });
 });
+

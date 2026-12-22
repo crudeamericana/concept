@@ -1,5 +1,12 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import type { ByoConfigInput, ByoConnectionTestResult } from '@yarn/shared';
+import { createReadStream } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
+import { Readable } from 'node:stream';
+import {
+  ByoConfigInputSchema,
+  type ByoConfigInput,
+  type ByoConnectionTestResult,
+} from '@yarn/shared';
 
 type FetchLike = typeof fetch;
 
@@ -19,8 +26,8 @@ function encodeRfc3986(segment: string): string {
 }
 
 function joinObjectKey(prefix: string, relativeKey: string): string {
-  const cleanPrefix = prefix.replace(/^\/+|\/+$/g, '');
-  const cleanRel = relativeKey.replace(/^\/+/, '');
+  const cleanPrefix = prefix.replace(/^\/+|\/+$/g, '').replace(/\/{2,}/g, '/');
+  const cleanRel = relativeKey.replace(/^\/+/, '').replace(/\/{2,}/g, '/');
   return cleanPrefix ? `${cleanPrefix}/${cleanRel}` : cleanRel;
 }
 
@@ -29,10 +36,14 @@ function joinObjectKey(prefix: string, relativeKey: string): string {
  * Credentials stay strictly in the desktop main process and never touch our backend.
  */
 export class ByoS3Client {
+  private readonly config: ByoConfigInput;
+
   constructor(
-    private readonly config: ByoConfigInput,
+    config: ByoConfigInput,
     private readonly fetchImpl: FetchLike = fetch
-  ) {}
+  ) {
+    this.config = ByoConfigInputSchema.parse(config);
+  }
 
   buildObjectKey(relativeKey: string): string {
     return joinObjectKey(this.config.keyPrefix, relativeKey);
@@ -49,6 +60,7 @@ export class ByoS3Client {
     objectKey: string;
     payloadHash: string;
     contentType?: string;
+    contentLength?: number;
     now?: Date;
   }): { url: string; headers: Record<string, string> } {
     const now = params.now ?? new Date();
@@ -108,6 +120,9 @@ export class ByoS3Client {
     if (params.contentType) {
       headers['Content-Type'] = params.contentType;
     }
+    if (params.contentLength !== undefined) {
+      headers['Content-Length'] = String(params.contentLength);
+    }
 
     return {
       url: `${endpoint.origin}${canonicalUri}`,
@@ -127,22 +142,74 @@ export class ByoS3Client {
       objectKey,
       payloadHash,
       contentType,
+      contentLength: body.byteLength,
     });
 
     const res = await this.fetchImpl(signed.url, {
       method: 'PUT',
       headers: signed.headers,
       body: Buffer.from(body),
+      redirect: 'error',
     });
 
     if (!res.ok) {
       const detail = await res.text().catch(() => res.statusText);
       throw new Error(`BYO bucket PUT failed (${res.status}): ${detail.slice(0, 240)}`);
     }
+    await res.body?.cancel().catch(() => undefined);
 
     return {
       objectKey,
       publicUrl: this.buildPublicUrl(objectKey),
+    };
+  }
+
+  /**
+   * Streams a large file directly from disk to the user's S3/R2/B2 bucket using
+   * SigV4 UNSIGNED-PAYLOAD so multi-hundred-MB recordings never exhaust Electron RAM.
+   */
+  async putFile(
+    relativeKey: string,
+    filePath: string,
+    contentType: string
+  ): Promise<{ objectKey: string; publicUrl: string; sizeBytes: number }> {
+    const info = await stat(filePath);
+    if (this.fetchImpl !== fetch) {
+      // Custom fetchImpl (unit tests) may expect Buffer body
+      const bytes = await readFile(filePath);
+      const uploaded = await this.putObject(relativeKey, bytes, contentType);
+      return { ...uploaded, sizeBytes: info.size };
+    }
+
+    const objectKey = this.buildObjectKey(relativeKey);
+    const signed = this.signRequest({
+      method: 'PUT',
+      objectKey,
+      payloadHash: 'UNSIGNED-PAYLOAD',
+      contentType,
+      contentLength: info.size,
+    });
+
+    const stream = Readable.toWeb(createReadStream(filePath)) as unknown as BodyInit;
+    const init: RequestInit & { duplex: 'half' } = {
+      method: 'PUT',
+      headers: signed.headers,
+      body: stream,
+      redirect: 'error',
+      duplex: 'half',
+    };
+    const res = await this.fetchImpl(signed.url, init);
+
+    if (!res.ok) {
+      const detail = await res.text().catch(() => res.statusText);
+      throw new Error(`BYO bucket PUT failed (${res.status}): ${detail.slice(0, 240)}`);
+    }
+    await res.body?.cancel().catch(() => undefined);
+
+    return {
+      objectKey,
+      publicUrl: this.buildPublicUrl(objectKey),
+      sizeBytes: info.size,
     };
   }
 
@@ -156,14 +223,16 @@ export class ByoS3Client {
     const res = await this.fetchImpl(signed.url, {
       method: 'DELETE',
       headers: signed.headers,
+      redirect: 'error',
     });
+    await res.body?.cancel().catch(() => undefined);
 
     return res.ok || res.status === 404;
   }
 
   /**
    * End-to-end pre-flight check: writes a tiny probe object, validates public HTTPS HEAD,
-   * byte-range 206 playback support, and GET CORS headers, then deletes the probe.
+   * strict HTTP 206 byte-range playback support, and GET CORS headers, then deletes the probe.
    */
   async testConnection(): Promise<ByoConnectionTestResult> {
     const probeBytes = Buffer.from('yarn-byo-probe-0123456789abcdef', 'utf8');
@@ -176,6 +245,7 @@ export class ByoS3Client {
     let range206Ok = false;
     let corsOk = false;
     let cleanedUp = false;
+    let caughtError: string | null = null;
 
     try {
       const putRes = await this.putObject(probeRelKey, probeBytes, 'text/plain');
@@ -184,21 +254,37 @@ export class ByoS3Client {
       canWrite = true;
 
       // Check public HTTPS HEAD
-      const headRes = await this.fetchImpl(probeUrl, { method: 'HEAD' });
+      const headRes = await this.fetchImpl(probeUrl, {
+        method: 'HEAD',
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      });
       publicHeadOk = headRes.ok;
+      await headRes.body?.cancel().catch(() => undefined);
 
-      // Check byte-range 206 + CORS headers
+      // Check strict byte-range 206 + CORS headers
       const rangeRes = await this.fetchImpl(probeUrl, {
         method: 'GET',
         headers: {
           Range: 'bytes=0-7',
           Origin: 'https://yarn-web-eu6.pages.dev',
         },
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
       });
-      range206Ok = rangeRes.status === 206 || rangeRes.ok;
+      range206Ok = rangeRes.status === 206;
       const acao = rangeRes.headers.get('access-control-allow-origin');
       corsOk = acao === '*' || acao === 'https://yarn-web-eu6.pages.dev';
+      await rangeRes.body?.cancel().catch(() => undefined);
     } catch (err) {
+      caughtError = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (objectKey) {
+        cleanedUp = await this.deleteObject(objectKey).catch(() => false);
+      }
+    }
+
+    if (caughtError !== null) {
       return {
         ok: false,
         canWrite,
@@ -207,12 +293,8 @@ export class ByoS3Client {
         corsOk,
         cleanedUp,
         probeUrl: probeUrl || undefined,
-        message: err instanceof Error ? err.message : String(err),
+        message: caughtError,
       };
-    } finally {
-      if (objectKey) {
-        cleanedUp = await this.deleteObject(objectKey).catch(() => false);
-      }
     }
 
     const ok = canWrite && publicHeadOk && range206Ok && corsOk;
@@ -222,7 +304,7 @@ export class ByoS3Client {
     } else if (!corsOk) {
       message = 'Write & public playback succeeded, but CORS headers are missing. Paste the recommended CORS JSON into your bucket settings for captions/transcripts.';
     } else if (!range206Ok) {
-      message = 'Write succeeded, but Range GET failed. Ensure your public endpoint supports HTTP byte-range requests.';
+      message = 'Write succeeded, but Range GET did not return HTTP 206 Partial Content. Ensure your public endpoint supports HTTP byte-range requests.';
     }
 
     return {

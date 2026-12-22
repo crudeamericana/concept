@@ -32,4 +32,33 @@ describe('Web viewer utilities', () => {
     expect(vtt).toContain('00:00:00.000 --> 00:00:00.900\nHello world!');
     expect(vtt).toContain('00:00:02.500 --> 00:00:03.400\nNext section.');
   });
+
+  it('sanitizes WebVTT cue delimiters/HTML entities and prevents overlapping cues', () => {
+    const vtt = transcriptToWebVtt({
+      version: 1,
+      language: 'en',
+      modelId: 'ggml-base.en',
+      words: [
+        { id: '1', text: 'A --> <b>x</b> & y', startMs: 0, endMs: 500 },
+        { id: '2', text: 'line1\n\nline2', startMs: 510, endMs: 600 },
+        // Out-of-order / overlapping start time after long punctuation pause
+        { id: '3', text: 'Next.', startMs: 2000, endMs: 2400 },
+        { id: '4', text: 'Overlap', startMs: 2300, endMs: 2600 },
+      ],
+    });
+
+    const bodyLines = vtt.split('\n').filter((l) => !l.includes('-->') && l !== 'WEBVTT' && l.trim() !== '');
+    expect(bodyLines.join(' ')).not.toContain('-->');
+    expect(bodyLines.join(' ')).not.toContain('<b>');
+    expect(bodyLines.join(' ')).toContain('&lt;b&gt;');
+    expect(bodyLines.join(' ')).toContain('&amp;');
+
+    // Verify timestamps are monotonically non-overlapping across cues
+    const cueRanges = [...vtt.matchAll(/(\d{2}:\d{2}:\d{2}\.\d{3}) --> (\d{2}:\d{2}:\d{2}\.\d{3})/g)];
+    expect(cueRanges.length).toBeGreaterThanOrEqual(2);
+    for (let i = 1; i < cueRanges.length; i++) {
+      expect(cueRanges[i]![1]! >= cueRanges[i - 1]![2]!).toBe(true);
+    }
+  });
 });
+

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ALLOWED_REACTIONS,
   PLAYBACK_SPEEDS,
@@ -15,9 +15,29 @@ import { YarnIcon } from './YarnIcon.js';
 
 const VIEWER_NAME_KEY = 'yarn_viewer_name';
 
+function safeGetStorage(key: string): string {
+  try {
+    return window.localStorage.getItem(key) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function safeSetStorage(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Restricted storage / Safari private mode
+  }
+}
+
 function getVideoIdFromPath(): string | null {
   const seg = window.location.pathname.replace(/^\/+|\/+$/g, '');
   return seg.length >= 8 ? seg : null;
+}
+
+function clampMarkerPercent(pct: number): number {
+  return Math.min(98, Math.max(2, pct));
 }
 
 export function App() {
@@ -26,9 +46,12 @@ export function App() {
     (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 
   const [video, setVideo] = useState<PublicVideoPayload | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [transcript, setTranscript] = useState<Transcript | null>(null);
+  const [transcriptStatus, setTranscriptStatus] = useState<'idle' | 'loading' | 'loaded' | 'error'>('idle');
   const [captionTrackUrl, setCaptionTrackUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [videoPlaybackError, setVideoPlaybackError] = useState(false);
 
   const [speed, setSpeed] = useState<PlaybackSpeed>(1);
   const [currentTimeMs, setCurrentTimeMs] = useState(0);
@@ -36,22 +59,34 @@ export function App() {
   const [sidebarTab, setSidebarTab] = useState<'comments' | 'transcript'>('comments');
   const [transcriptQuery, setTranscriptQuery] = useState('');
 
-  const [authorName, setAuthorName] = useState<string>(
-    () => window.localStorage.getItem(VIEWER_NAME_KEY) ?? ''
-  );
+  const [authorName, setAuthorName] = useState<string>(() => safeGetStorage(VIEWER_NAME_KEY));
   const [commentBody, setCommentBody] = useState('');
   const [pinTimestamp, setPinTimestamp] = useState(true);
   const [submittingComment, setSubmittingComment] = useState(false);
   const [commentError, setCommentError] = useState<string | null>(null);
-  const [reactionPulse, setReactionPulse] = useState<string | null>(null);
-  const [copiedLink, setCopiedLink] = useState(false);
+  const [reactionPulse, setReactionPulse] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const [copiedLink, setCopiedLink] = useState<'idle' | 'copied' | 'failed'>('idle');
 
   const [showReportModal, setShowReportModal] = useState(false);
   const [reportReason, setReportReason] = useState<'spam' | 'copyright' | 'harassment' | 'illegal' | 'other'>('spam');
   const [reportDetails, setReportDetails] = useState('');
+  const [submittingReport, setSubmittingReport] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
   const [reportSubmitted, setReportSubmitted] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const timelineBarRef = useRef<HTMLDivElement | null>(null);
+  const pulseTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    document.title = video?.title ? `${video.title} — Yarn` : 'Yarn';
+  }, [video?.title]);
+
+  useEffect(() => {
+    return () => {
+      if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!videoId) return;
@@ -72,6 +107,7 @@ export function App() {
           setVideo(data);
           setDurationMs(data.durationMs);
           setError(null);
+          setVideoPlaybackError(false);
           if (data.status === 'uploading') {
             pollTimer = window.setTimeout(load, 3500);
           }
@@ -86,32 +122,42 @@ export function App() {
       cancelled = true;
       if (pollTimer !== undefined) window.clearTimeout(pollTimer);
     };
-  }, [apiBase, videoId]);
+  }, [apiBase, videoId, reloadNonce]);
 
   // Load optional synced transcript JSON & build client-side WebVTT closed caption Blob
   useEffect(() => {
     if (!video?.transcriptUrl) {
       setTranscript(null);
+      setCaptionTrackUrl(null);
+      setTranscriptStatus('idle');
       return;
     }
     let cancelled = false;
     let objectUrl: string | null = null;
+    setTranscriptStatus('loading');
 
     void fetch(video.transcriptUrl)
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
       .then((raw) => {
-        if (cancelled || !raw) return;
+        if (cancelled) return;
         const parsed = TranscriptSchema.safeParse(raw);
-        if (!parsed.success) return;
+        if (!parsed.success) {
+          setTranscriptStatus('error');
+          return;
+        }
         setTranscript(parsed.data);
         const vtt = transcriptToWebVtt(parsed.data);
         objectUrl = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
         setCaptionTrackUrl(objectUrl);
+        setTranscriptStatus('loaded');
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!cancelled) setTranscriptStatus('error');
+      });
 
     return () => {
       cancelled = true;
+      setCaptionTrackUrl(null);
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [video?.transcriptUrl]);
@@ -122,9 +168,20 @@ export function App() {
     }
   }, [speed]);
 
+  // Escape closes Report modal
+  useEffect(() => {
+    if (!showReportModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowReportModal(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showReportModal]);
+
   // Keyboard shortcuts (Space/K play-pause, J/L or arrows +/-5s, M mute, F fullscreen)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (showReportModal || e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -138,14 +195,22 @@ export function App() {
       const el = videoRef.current;
       if (!el) return;
 
-      if (e.key === ' ' || e.key.toLowerCase() === 'k') {
+      const isInteractiveControl =
+        target?.tagName === 'BUTTON' || target?.tagName === 'A' || target?.tagName === 'VIDEO';
+
+      if (e.key === ' ') {
+        if (isInteractiveControl) return;
         e.preventDefault();
         if (el.paused) void el.play();
         else el.pause();
-      } else if (e.key === 'ArrowLeft' || e.key.toLowerCase() === 'j') {
+      } else if (e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (el.paused) void el.play();
+        else el.pause();
+      } else if ((e.key === 'ArrowLeft' && target?.tagName !== 'VIDEO') || e.key.toLowerCase() === 'j') {
         e.preventDefault();
         el.currentTime = Math.max(0, el.currentTime - 5);
-      } else if (e.key === 'ArrowRight' || e.key.toLowerCase() === 'l') {
+      } else if ((e.key === 'ArrowRight' && target?.tagName !== 'VIDEO') || e.key.toLowerCase() === 'l') {
         e.preventDefault();
         el.currentTime = Math.min(el.duration || Infinity, el.currentTime + 5);
       } else if (e.key.toLowerCase() === 'm') {
@@ -163,7 +228,7 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [showReportModal]);
 
   const reactionCounts = useMemo(() => {
     const counts = new Map<AllowedReaction, number>();
@@ -173,6 +238,38 @@ export function App() {
     return counts;
   }, [video?.reactions]);
 
+  const effectiveDurationMs = Math.max(durationMs, video?.durationMs ?? 0, 1);
+
+  // Cluster reactions into 3% timeline buckets so identical timestamps never stack invisibly
+  const clusteredReactions = useMemo(() => {
+    const clusters: {
+      key: string;
+      pct: number;
+      timestampMs: number;
+      emojis: string[];
+      count: number;
+    }[] = [];
+    for (const rx of video?.reactions ?? []) {
+      const pct = clampMarkerPercent(computeMarkerPercent(rx.timestampMs, effectiveDurationMs));
+      const existing = clusters.find((c) => Math.abs(c.pct - pct) < 3.2);
+      if (existing) {
+        existing.count += 1;
+        if (!existing.emojis.includes(rx.emoji) && existing.emojis.length < 2) {
+          existing.emojis.push(rx.emoji);
+        }
+      } else {
+        clusters.push({
+          key: rx.id,
+          pct,
+          timestampMs: rx.timestampMs,
+          emojis: [rx.emoji],
+          count: 1,
+        });
+      }
+    }
+    return clusters;
+  }, [video?.reactions, effectiveDurationMs]);
+
   const filteredTranscriptWords = useMemo(() => {
     if (!transcript) return [];
     const q = transcriptQuery.trim().toLowerCase();
@@ -180,19 +277,23 @@ export function App() {
     return transcript.words.filter((w) => w.text.toLowerCase().includes(q));
   }, [transcript, transcriptQuery]);
 
-  function seekToMs(ms: number) {
+  const seekToMs = useCallback((ms: number) => {
     const el = videoRef.current;
     if (!el) return;
     el.currentTime = Math.max(0, ms / 1000);
     setCurrentTimeMs(ms);
     void el.play().catch(() => undefined);
+  }, []);
+
+  function showPulse(kind: 'ok' | 'error', text: string) {
+    setReactionPulse({ kind, text });
+    if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+    pulseTimerRef.current = window.setTimeout(() => setReactionPulse(null), 1800);
   }
 
   async function handleAddReaction(emoji: AllowedReaction) {
     if (!videoId || !video) return;
     const ts = Math.round(currentTimeMs);
-    setReactionPulse(`${emoji} at ${formatTimeMs(ts)}`);
-    window.setTimeout(() => setReactionPulse(null), 1400);
 
     try {
       const res = await fetch(`${apiBase}/api/v1/videos/${encodeURIComponent(videoId)}/reactions`, {
@@ -200,13 +301,17 @@ export function App() {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ emoji, timestampMs: ts }),
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        showPulse('error', res.status === 429 ? 'Slow down a moment…' : 'Could not save reaction.');
+        return;
+      }
       const created = (await res.json()) as PublicReaction;
       setVideo((prev) =>
         prev ? { ...prev, reactions: [...prev.reactions, created] } : prev
       );
+      showPulse('ok', `${emoji} at ${formatTimeMs(ts)}`);
     } catch {
-      // Non-fatal network error
+      showPulse('error', 'Network error while saving reaction.');
     }
   }
 
@@ -220,7 +325,7 @@ export function App() {
       return;
     }
 
-    window.localStorage.setItem(VIEWER_NAME_KEY, cleanName);
+    safeSetStorage(VIEWER_NAME_KEY, cleanName);
     setSubmittingComment(true);
     setCommentError(null);
 
@@ -235,7 +340,14 @@ export function App() {
         }),
       });
       if (!res.ok) {
-        const msg = await res.text().catch(() => 'Failed to post comment');
+        const raw = await res.text().catch(() => 'Failed to post comment');
+        let msg = raw;
+        try {
+          const parsed = JSON.parse(raw) as { error?: string };
+          if (parsed.error) msg = parsed.error;
+        } catch {
+          // Keep plain text
+        }
         setCommentError(msg);
         return;
       }
@@ -253,13 +365,29 @@ export function App() {
 
   async function handleSubmitReport(e: React.FormEvent) {
     e.preventDefault();
-    if (!videoId) return;
-    await fetch(`${apiBase}/api/v1/videos/${encodeURIComponent(videoId)}/report`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ reason: reportReason, details: reportDetails.trim() || undefined }),
-    }).catch(() => undefined);
-    setReportSubmitted(true);
+    if (!videoId || submittingReport) return;
+    setSubmittingReport(true);
+    setReportError(null);
+    try {
+      const res = await fetch(`${apiBase}/api/v1/videos/${encodeURIComponent(videoId)}/report`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ reason: reportReason, details: reportDetails.trim() || undefined }),
+      });
+      if (!res.ok) {
+        setReportError(
+          res.status === 429
+            ? 'Too many reports submitted recently. Please wait and try again.'
+            : `Report failed (${res.status}). Please try again.`
+        );
+        return;
+      }
+      setReportSubmitted(true);
+    } catch {
+      setReportError('Network error while submitting report.');
+    } finally {
+      setSubmittingReport(false);
+    }
   }
 
   if (!videoId) {
@@ -286,7 +414,26 @@ export function App() {
           <span>Yarn</span>
         </div>
         <h1 style={{ margin: '0 0 8px', fontSize: 20 }}>Recording Unavailable</h1>
-        <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>{error}</p>
+        <p style={{ margin: '0 0 16px', color: 'var(--ink-secondary)' }}>{error}</p>
+        <button
+          type="button"
+          onClick={() => {
+            setError(null);
+            setReloadNonce((n) => n + 1);
+          }}
+          style={{
+            padding: '7px 14px',
+            borderRadius: 8,
+            border: '1px solid var(--border-strong)',
+            background: 'var(--bg-surface)',
+            color: 'var(--ink)',
+            fontWeight: 600,
+            fontSize: 13,
+            cursor: 'pointer',
+          }}
+        >
+          Retry
+        </button>
       </main>
     );
   }
@@ -335,8 +482,6 @@ export function App() {
     );
   }
 
-  const effectiveDurationMs = Math.max(durationMs, video.durationMs, 1);
-
   return (
     <div className="viewer-shell">
       <header
@@ -370,10 +515,15 @@ export function App() {
         <div style={{ display: 'flex', gap: 8 }}>
           <button
             type="button"
-            onClick={() => {
-              void navigator.clipboard?.writeText(window.location.href);
-              setCopiedLink(true);
-              window.setTimeout(() => setCopiedLink(false), 1800);
+            onClick={async () => {
+              try {
+                if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+                await navigator.clipboard.writeText(window.location.href);
+                setCopiedLink('copied');
+              } catch {
+                setCopiedLink('failed');
+              }
+              window.setTimeout(() => setCopiedLink('idle'), 2000);
             }}
             style={{
               padding: '7px 14px',
@@ -386,12 +536,19 @@ export function App() {
               fontSize: 13,
             }}
           >
-            {copiedLink ? 'Link Copied!' : 'Copy Link'}
+            {copiedLink === 'copied'
+              ? 'Link Copied!'
+              : copiedLink === 'failed'
+                ? 'Copy Failed'
+                : 'Copy Link'}
           </button>
           <button
             type="button"
             onClick={() => {
               setReportSubmitted(false);
+              setReportError(null);
+              setReportDetails('');
+              setReportReason('spam');
               setShowReportModal(true);
             }}
             style={{
@@ -412,37 +569,85 @@ export function App() {
       <div className="viewer-grid">
         <section>
           {video.mediaUrl && (
-            <video
-              ref={videoRef}
-              src={video.mediaUrl}
-              poster={video.thumbnailUrl ?? undefined}
-              controls
-              playsInline
-              onTimeUpdate={(e) => setCurrentTimeMs(e.currentTarget.currentTime * 1000)}
-              onLoadedMetadata={(e) => {
-                if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
-                  setDurationMs(e.currentTarget.duration * 1000);
-                }
-              }}
-              style={{ width: '100%', borderRadius: 12, background: '#000', display: 'block' }}
-            >
-              {captionTrackUrl && (
-                <track kind="captions" src={captionTrackUrl} srcLang="en" label="English" default />
-              )}
-            </video>
+            videoPlaybackError ? (
+              <div
+                role="alert"
+                style={{
+                  border: '1px solid var(--danger-border)',
+                  background: 'var(--danger-soft)',
+                  color: 'var(--danger)',
+                  borderRadius: 12,
+                  padding: 24,
+                  textAlign: 'center',
+                }}
+              >
+                <p style={{ margin: '0 0 10px', fontWeight: 600 }}>
+                  Could not load the video stream.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVideoPlaybackError(false);
+                    videoRef.current?.load();
+                  }}
+                  style={{
+                    padding: '6px 14px',
+                    borderRadius: 8,
+                    border: '1px solid var(--border-strong)',
+                    background: 'var(--bg-surface)',
+                    color: 'var(--ink)',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Retry Video
+                </button>
+              </div>
+            ) : (
+              <video
+                ref={videoRef}
+                src={video.mediaUrl}
+                poster={video.thumbnailUrl ?? undefined}
+                controls
+                playsInline
+                onError={() => setVideoPlaybackError(true)}
+                onTimeUpdate={(e) => setCurrentTimeMs(e.currentTarget.currentTime * 1000)}
+                onLoadedMetadata={(e) => {
+                  e.currentTarget.playbackRate = speed;
+                  if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
+                    setDurationMs(e.currentTarget.duration * 1000);
+                  }
+                }}
+                style={{ width: '100%', borderRadius: 12, background: '#000', display: 'block' }}
+              >
+                {captionTrackUrl && (
+                  <track kind="captions" src={captionTrackUrl} srcLang="en" label="English" default />
+                )}
+              </video>
+            )
           )}
 
-          {/* Interactive timeline marker strip for comments & emoji reactions */}
+          {/* Interactive timeline marker strip for seeking, comments & clustered emoji reactions */}
           <div
+            ref={timelineBarRef}
+            onClick={(e) => {
+              if ((e.target as HTMLElement).closest('button')) return;
+              const box = timelineBarRef.current?.getBoundingClientRect();
+              if (!box || box.width <= 0) return;
+              const ratio = Math.max(0, Math.min(1, (e.clientX - box.left) / box.width));
+              seekToMs(Math.round(ratio * effectiveDurationMs));
+            }}
             style={{
               position: 'relative',
-              height: 28,
+              height: 30,
               marginTop: 10,
               background: 'var(--bg-chrome)',
               borderRadius: 8,
               border: '1px solid var(--border)',
+              cursor: 'pointer',
+              overflow: 'hidden',
             }}
-            title="Click any marker to jump to that moment"
+            title="Click anywhere to seek, or click any marker to jump to that moment"
           >
             <div
               style={{
@@ -456,25 +661,35 @@ export function App() {
                 pointerEvents: 'none',
               }}
             />
-            {video.reactions.map((rx) => (
+            {clusteredReactions.map((cluster) => (
               <button
-                key={rx.id}
+                key={cluster.key}
                 type="button"
-                onClick={() => seekToMs(rx.timestampMs)}
-                title={`${rx.emoji} at ${formatTimeMs(rx.timestampMs)}`}
+                onClick={() => seekToMs(cluster.timestampMs)}
+                title={`${cluster.emojis.join('')} (${cluster.count}) at ${formatTimeMs(cluster.timestampMs)}`}
                 style={{
                   position: 'absolute',
-                  left: `${computeMarkerPercent(rx.timestampMs, effectiveDurationMs)}%`,
+                  left: `${cluster.pct}%`,
                   top: '50%',
                   transform: 'translate(-50%, -50%)',
-                  background: 'transparent',
-                  border: 'none',
+                  background: 'var(--bg-surface)',
+                  border: '1px solid var(--border)',
+                  borderRadius: 999,
                   cursor: 'pointer',
-                  fontSize: 13,
-                  padding: 0,
+                  fontSize: 12,
+                  lineHeight: 1,
+                  padding: '2px 5px',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 2,
                 }}
               >
-                {rx.emoji}
+                <span>{cluster.emojis[0]}</span>
+                {cluster.count > 1 && (
+                  <span style={{ fontSize: 10, fontWeight: 700, color: 'var(--ink-secondary)' }}>
+                    {cluster.count}
+                  </span>
+                )}
               </button>
             ))}
             {video.comments
@@ -484,10 +699,11 @@ export function App() {
                   key={c.id}
                   type="button"
                   onClick={() => seekToMs(c.timestampMs!)}
+                  aria-label={`Comment by ${c.authorName} at ${formatTimeMs(c.timestampMs!)}`}
                   title={`${c.authorName} at ${formatTimeMs(c.timestampMs!)}: ${c.body}`}
                   style={{
                     position: 'absolute',
-                    left: `${computeMarkerPercent(c.timestampMs!, effectiveDurationMs)}%`,
+                    left: `${clampMarkerPercent(computeMarkerPercent(c.timestampMs!, effectiveDurationMs))}%`,
                     top: 3,
                     transform: 'translateX(-50%)',
                     width: 8,
@@ -539,13 +755,20 @@ export function App() {
                 );
               })}
               {reactionPulse && (
-                <span style={{ fontSize: 12, color: 'var(--accent)', fontWeight: 600 }}>
-                  {reactionPulse}
+                <span
+                  role="status"
+                  style={{
+                    fontSize: 12,
+                    color: reactionPulse.kind === 'error' ? 'var(--danger)' : 'var(--accent)',
+                    fontWeight: 600,
+                  }}
+                >
+                  {reactionPulse.text}
                 </span>
               )}
             </div>
 
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
               {PLAYBACK_SPEEDS.map((s) => (
                 <button
                   key={s}
@@ -574,7 +797,7 @@ export function App() {
                     if (document.pictureInPictureElement) {
                       void document.exitPictureInPicture();
                     } else {
-                      void el.requestPictureInPicture?.();
+                      void el.requestPictureInPicture?.().catch(() => undefined);
                     }
                   }}
                   style={{
@@ -582,6 +805,7 @@ export function App() {
                     borderRadius: 6,
                     border: '1px solid var(--border-strong)',
                     background: 'var(--bg-surface)',
+                    color: 'var(--ink)',
                     fontSize: 12,
                     cursor: 'pointer',
                   }}
@@ -686,7 +910,11 @@ export function App() {
                     {submittingComment ? 'Posting…' : 'Post'}
                   </button>
                 </div>
-                {commentError && <div style={{ fontSize: 12, color: '#dc2626' }}>{commentError}</div>}
+                {commentError && (
+                  <div role="alert" style={{ fontSize: 12, color: 'var(--danger)' }}>
+                    {commentError}
+                  </div>
+                )}
               </form>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: 420, overflowY: 'auto' }}>
@@ -735,7 +963,15 @@ export function App() {
             </>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {!transcript ? (
+              {transcriptStatus === 'loading' ? (
+                <p style={{ fontSize: 13, color: 'var(--ink-muted)', margin: '8px 0' }}>
+                  Loading transcript…
+                </p>
+              ) : transcriptStatus === 'error' ? (
+                <p style={{ fontSize: 13, color: 'var(--danger)', margin: '8px 0' }}>
+                  Transcript could not be loaded.
+                </p>
+              ) : !transcript ? (
                 <p style={{ fontSize: 13, color: 'var(--ink-muted)', margin: '8px 0' }}>
                   No transcript was included with this recording.
                 </p>
@@ -743,35 +979,43 @@ export function App() {
                 <>
                   <input
                     type="search"
+                    aria-label="Search transcript"
                     value={transcriptQuery}
                     onChange={(e) => setTranscriptQuery(e.target.value)}
                     placeholder="Search transcript…"
                     style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border-strong)', fontSize: 13 }}
                   />
-                  <div style={{ lineHeight: 1.7, fontSize: 13, maxHeight: 420, overflowY: 'auto' }}>
-                    {filteredTranscriptWords.map((w) => {
-                      const active = currentTimeMs >= w.startMs && currentTimeMs <= w.endMs;
-                      return (
-                        <button
-                          key={w.id}
-                          type="button"
-                          onClick={() => seekToMs(w.startMs)}
-                          style={{
-                            border: 'none',
-                            background: active ? 'var(--accent-soft)' : 'transparent',
-                            color: 'var(--ink)',
-                            borderRadius: 4,
-                            padding: '1px 3px',
-                            marginRight: 2,
-                            cursor: 'pointer',
-                            fontSize: 13,
-                          }}
-                        >
-                          {w.text}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  {filteredTranscriptWords.length === 0 ? (
+                    <p style={{ fontSize: 13, color: 'var(--ink-muted)', margin: '8px 0' }}>
+                      No words match &ldquo;{transcriptQuery.trim()}&rdquo;.
+                    </p>
+                  ) : (
+                    <div style={{ lineHeight: 1.7, fontSize: 13, maxHeight: 420, overflowY: 'auto' }}>
+                      {filteredTranscriptWords.map((w) => {
+                        const active = currentTimeMs >= w.startMs && currentTimeMs <= w.endMs;
+                        return (
+                          <button
+                            key={w.id}
+                            type="button"
+                            onClick={() => seekToMs(w.startMs)}
+                            style={{
+                              border: 'none',
+                              background: active ? 'var(--accent-soft)' : 'transparent',
+                              color: 'var(--ink)',
+                              fontWeight: active ? 600 : 400,
+                              borderRadius: 4,
+                              padding: '1px 3px',
+                              marginRight: 2,
+                              cursor: 'pointer',
+                              fontSize: 13,
+                            }}
+                          >
+                            {w.text}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -793,26 +1037,47 @@ export function App() {
           }}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Report Recording"
             onClick={(e) => e.stopPropagation()}
             style={{
               background: 'var(--bg-surface)',
+              border: '1px solid var(--border)',
               borderRadius: 12,
               padding: 20,
               width: 360,
               maxWidth: '90vw',
+              boxShadow: '0 20px 50px rgba(0,0,0,0.3)',
             }}
           >
             <h3 style={{ marginTop: 0 }}>Report Recording</h3>
             {reportSubmitted ? (
               <div>
-                <p style={{ fontSize: 14 }}>Thanks — your report has been logged for review.</p>
-                <button type="button" onClick={() => setShowReportModal(false)}>
+                <p style={{ fontSize: 14, color: 'var(--ink-secondary)' }}>
+                  Thanks — your report has been logged for review.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowReportModal(false)}
+                  style={{
+                    padding: '7px 14px',
+                    borderRadius: 8,
+                    border: '1px solid var(--border-strong)',
+                    background: 'var(--bg-chrome)',
+                    color: 'var(--ink)',
+                    fontWeight: 600,
+                    fontSize: 13,
+                    cursor: 'pointer',
+                  }}
+                >
                   Close
                 </button>
               </div>
             ) : (
               <form onSubmit={(e) => void handleSubmitReport(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <select
+                  aria-label="Report reason"
                   value={reportReason}
                   onChange={(e) => setReportReason(e.target.value as typeof reportReason)}
                   style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border-strong)' }}
@@ -828,24 +1093,46 @@ export function App() {
                   onChange={(e) => setReportDetails(e.target.value)}
                   placeholder="Optional details…"
                   rows={3}
+                  maxLength={1000}
                   style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border-strong)' }}
                 />
+                {reportError && (
+                  <div role="alert" style={{ fontSize: 12, color: 'var(--danger)' }}>
+                    {reportError}
+                  </div>
+                )}
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                  <button type="button" onClick={() => setShowReportModal(false)}>
+                  <button
+                    type="button"
+                    disabled={submittingReport}
+                    onClick={() => setShowReportModal(false)}
+                    style={{
+                      padding: '6px 12px',
+                      borderRadius: 6,
+                      border: '1px solid var(--border-strong)',
+                      background: 'var(--bg-surface)',
+                      color: 'var(--ink)',
+                      fontSize: 13,
+                      cursor: 'pointer',
+                    }}
+                  >
                     Cancel
                   </button>
                   <button
                     type="submit"
+                    disabled={submittingReport}
                     style={{
                       padding: '6px 12px',
                       borderRadius: 6,
                       border: 'none',
-                      background: '#dc2626',
-                      color: '#fff',
+                      background: 'var(--danger-solid)',
+                      color: '#FFFFFF',
+                      fontWeight: 600,
+                      fontSize: 13,
                       cursor: 'pointer',
                     }}
                   >
-                    Submit Report
+                    {submittingReport ? 'Submitting…' : 'Submit Report'}
                   </button>
                 </div>
               </form>

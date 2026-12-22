@@ -2,15 +2,15 @@ import { useCallback, useEffect, useState } from 'react';
 import type { MediaPermissionsStatus, PermissionState } from '@yarn/shared';
 
 function statusBadge(state: PermissionState): { bg: string; fg: string; label: string } {
-  if (state === 'granted') return { bg: '#dcfce7', fg: '#166534', label: 'Granted' };
+  if (state === 'granted') return { bg: 'var(--success-soft)', fg: 'var(--success)', label: 'Granted' };
   if (state === 'denied' || state === 'restricted') {
-    return { bg: '#fee2e2', fg: '#991b1b', label: 'Blocked' };
+    return { bg: 'var(--danger-soft)', fg: 'var(--danger)', label: 'Blocked' };
   }
-  return { bg: '#fef3c7', fg: '#92400e', label: 'Needed' };
+  return { bg: 'var(--accent-soft)', fg: 'var(--accent)', label: 'Needed' };
 }
 
 /**
- * Guided first-run OS permissions onboarding card (macOS Screen Recording, Camera, Mic)
+ * Guided first-run OS permissions onboarding card (macOS Screen Recording, Camera, Mic; Windows Camera/Mic)
  * with direct System Settings deep links. Automatically hides once all permissions are granted.
  */
 export function PermissionsBanner() {
@@ -31,12 +31,13 @@ export function PermissionsBanner() {
     return null;
   }
 
-  const items: {
+  const allItems: {
     kind: 'screen' | 'camera' | 'microphone';
     title: string;
     state: PermissionState;
     canPrompt: boolean;
     hint: string;
+    show: boolean;
   }[] = [
     {
       kind: 'screen',
@@ -44,22 +45,26 @@ export function PermissionsBanner() {
       state: status.screen,
       canPrompt: false,
       hint: 'Enable Yarn in System Settings → Privacy & Security → Screen Recording, then restart.',
+      show: status.platform === 'darwin',
     },
     {
       kind: 'camera',
       title: 'Camera (Bubble)',
       state: status.camera,
-      canPrompt: true,
+      canPrompt: status.platform === 'darwin',
       hint: 'Optional — needed only when using the floating camera bubble.',
+      show: true,
     },
     {
       kind: 'microphone',
       title: 'Microphone',
       state: status.microphone,
-      canPrompt: true,
+      canPrompt: status.platform === 'darwin',
       hint: 'Needed to narrate your screen recordings.',
+      show: true,
     },
   ];
+  const items = allItems.filter((item) => item.show);
 
   return (
     <section
@@ -91,7 +96,7 @@ export function PermissionsBanner() {
         </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: `repeat(${items.length}, minmax(0, 1fr))`, gap: 10 }}>
         {items.map((item) => {
           const badge = statusBadge(item.state);
           return (
@@ -113,7 +118,7 @@ export function PermissionsBanner() {
                   {badge.label}
                 </span>
               </div>
-              <p style={{ margin: 0, fontSize: 11, color: '#4b5563' }}>{item.hint}</p>
+              <p style={{ margin: 0, fontSize: 11, color: 'var(--ink-secondary)' }}>{item.hint}</p>
               {item.state !== 'granted' && (
                 <div style={{ display: 'flex', gap: 6, marginTop: 'auto' }}>
                   {item.canPrompt && (
@@ -123,7 +128,7 @@ export function PermissionsBanner() {
                         await api?.requestMediaPermission(item.kind as 'camera' | 'microphone');
                         await refresh();
                       }}
-                      style={{ padding: '4px 8px', borderRadius: 6, border: 'none', background: 'var(--ink)', color: 'var(--bg-surface)', fontSize: 11, cursor: 'pointer' }}
+                      style={{ padding: '4px 8px', borderRadius: 6, border: 'none', background: 'var(--ink)', color: 'var(--bg-surface)', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}
                     >
                       Allow
                     </button>
@@ -131,7 +136,7 @@ export function PermissionsBanner() {
                   <button
                     type="button"
                     onClick={() => void api?.openPermissionSettings(item.kind)}
-                    style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', fontSize: 11, cursor: 'pointer' }}
+                    style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', color: 'var(--ink)', fontSize: 11, cursor: 'pointer' }}
                   >
                     Open Settings
                   </button>

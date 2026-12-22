@@ -25,6 +25,24 @@ export function formatAccountInfo(user: UserRow): UserAccountInfo {
   };
 }
 
+export async function resolveEffectiveUserPlan(
+  db: D1Database,
+  user: UserRow,
+  nowMs: number = Date.now()
+): Promise<UserRow> {
+  if (user.plan === 'grace' && user.plan_expires_at !== null && user.plan_expires_at <= nowMs) {
+    // Guard against concurrently downgrading a user who just resubscribed via Stripe webhook
+    await db
+      .prepare(
+        "UPDATE users SET plan = 'free', plan_expires_at = NULL WHERE id = ? AND plan = 'grace' AND plan_expires_at IS NOT NULL AND plan_expires_at <= ?"
+      )
+      .bind(user.id, nowMs)
+      .run();
+    return { ...user, plan: 'free', plan_expires_at: null };
+  }
+  return user;
+}
+
 /**
  * Resolves a `Bearer <token>` Authorization header to a UserRow, automatically
  * expiring elapsed 30-day grace periods back to 'free'.
@@ -52,15 +70,7 @@ export async function authenticateBearerUser(
     .first<UserRow>();
   if (!user) return null;
 
-  if (user.plan === 'grace' && user.plan_expires_at !== null && user.plan_expires_at <= nowMs) {
-    await db
-      .prepare("UPDATE users SET plan = 'free', plan_expires_at = NULL WHERE id = ?")
-      .bind(user.id)
-      .run();
-    return { ...user, plan: 'free', plan_expires_at: null };
-  }
-
-  return user;
+  return resolveEffectiveUserPlan(db, user, nowMs);
 }
 
 export async function sendMagicLinkEmail(
@@ -70,18 +80,25 @@ export async function sendMagicLinkEmail(
 ): Promise<boolean> {
   if (!env.RESEND_API_KEY) return false;
   const from = env.EMAIL_FROM ?? 'Yarn <noreply@yarn.example>';
-  const res = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${env.RESEND_API_KEY}`,
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({
-      from,
-      to: [email],
-      subject: 'Your Yarn sign-in code',
-      text: `Paste this one-time verification token into Yarn (valid for 15 minutes):\n\n${token}\n`,
-    }),
-  });
-  return res.ok;
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${env.RESEND_API_KEY}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        from,
+        to: [email],
+        subject: 'Your Yarn sign-in code',
+        text: `Paste this one-time verification token into Yarn (valid for 15 minutes):\n\n${token}\n`,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const ok = res.ok;
+    await res.body?.cancel().catch(() => undefined);
+    return ok;
+  } catch {
+    return false;
+  }
 }

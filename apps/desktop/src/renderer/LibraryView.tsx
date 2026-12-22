@@ -9,6 +9,12 @@ import {
   type StorageTier,
 } from '@yarn/shared';
 
+export interface ShareModalData {
+  title: string;
+  shareUrl: string;
+  qrSvg: string;
+}
+
 interface LibraryViewProps {
   recordings: LocalRecording[];
   recoverable: RecoverableSession[];
@@ -17,16 +23,15 @@ interface LibraryViewProps {
   shareProgress: Record<string, ShareProgressEvent>;
   byoConfigured: boolean;
   paidActive: boolean;
+  externalQrModal?: ShareModalData | null;
+  onClearExternalQrModal?: () => void;
   onSearchChange: (value: string) => void;
   onSelect: (id: string | null) => void;
   onEdit: (id: string) => void;
   onRename: (id: string, title: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onReveal: (id: string) => Promise<void>;
-  onShare: (
-    id: string,
-    tier: StorageTier
-  ) => Promise<{ shareUrl: string; qrSvg: string; title: string } | null>;
+  onShare: (id: string, tier: StorageTier) => Promise<ShareModalData | null>;
   onUnpublish: (id: string) => Promise<void>;
   onRecover: (sessionId: string) => Promise<void>;
   onDiscardRecoverable: (sessionId: string) => Promise<void>;
@@ -71,17 +76,56 @@ function badgeColors(kind: ReturnType<typeof computeLibraryStatusBadge>['kind'])
 export function LibraryView(props: LibraryViewProps) {
   const api = window.yarn;
   const selected = props.recordings.find((r) => r.id === props.selectedId) ?? null;
+  const selectedBadge = selected ? computeLibraryStatusBadge(selected.share) : null;
+
   const [editingTitleId, setEditingTitleId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
+  const renameCommittedRef = useRef(false);
+
   const [speed, setSpeed] = useState<PlaybackSpeed>(1);
   const [defaultTier, setDefaultTier] = useState<StorageTier>('free');
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [qrModal, setQrModal] = useState<{ title: string; shareUrl: string; qrSvg: string } | null>(
-    null
-  );
+  const [qrModal, setQrModal] = useState<ShareModalData | null>(null);
   const [copiedNotice, setCopiedNotice] = useState(false);
   const [shareError, setShareError] = useState<string | null>(null);
+
+  // Two-step confirmation keys (e.g. "delete:<id>", "unpublish:<id>", "discard:<sessionId>")
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const confirmTimerRef = useRef<number | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  function armConfirm(key: string) {
+    setConfirmKey(key);
+    if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+    confirmTimerRef.current = window.setTimeout(() => setConfirmKey(null), 4000);
+  }
+
+  useEffect(() => {
+    return () => {
+      if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+    };
+  }, []);
+
+  // Show QR modal when triggered externally (e.g., EditorView "Save & Share")
+  useEffect(() => {
+    if (props.externalQrModal) {
+      setQrModal(props.externalQrModal);
+      setCopiedNotice(true);
+      const t = window.setTimeout(() => setCopiedNotice(false), 2500);
+      props.onClearExternalQrModal?.();
+      return () => window.clearTimeout(t);
+    }
+  }, [props.externalQrModal, props.onClearExternalQrModal]);
+
+  // Escape closes QR modal
+  useEffect(() => {
+    if (!qrModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setQrModal(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [qrModal]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -89,11 +133,23 @@ export function LibraryView(props: LibraryViewProps) {
     }
   }, [speed, selected?.id]);
 
+  function startRename(rec: LocalRecording) {
+    renameCommittedRef.current = false;
+    setEditingTitleId(rec.id);
+    setDraftTitle(rec.title);
+  }
+
   async function commitRename(id: string) {
+    if (renameCommittedRef.current) return;
+    renameCommittedRef.current = true;
     const clean = draftTitle.trim();
     setEditingTitleId(null);
     if (clean) {
-      await props.onRename(id, clean);
+      try {
+        await props.onRename(id, clean);
+      } catch (err) {
+        setShareError(err instanceof Error ? err.message : String(err));
+      }
     }
   }
 
@@ -116,31 +172,68 @@ export function LibraryView(props: LibraryViewProps) {
 
   async function openExistingShareModal(rec: LocalRecording) {
     if (!api || !rec.share) return;
-    const qrSvg = await api.generateQrSvg(rec.share.shareUrl);
-    await api.copyToClipboard(rec.share.shareUrl);
-    setQrModal({ title: rec.title, shareUrl: rec.share.shareUrl, qrSvg });
-    setCopiedNotice(true);
-    window.setTimeout(() => setCopiedNotice(false), 2000);
+    try {
+      const qrSvg = await api.generateQrSvg(rec.share.shareUrl);
+      await api.copyToClipboard(rec.share.shareUrl);
+      setQrModal({ title: rec.title, shareUrl: rec.share.shareUrl, qrSvg });
+      setCopiedNotice(true);
+      window.setTimeout(() => setCopiedNotice(false), 2000);
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleDeleteConfirmed(id: string) {
+    setConfirmKey(null);
+    setShareError(null);
+    setBusyId(id);
+    try {
+      await props.onDelete(id);
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleUnpublishConfirmed(id: string) {
+    setConfirmKey(null);
+    setShareError(null);
+    setBusyId(id);
+    try {
+      await props.onUnpublish(id);
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
   }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {shareError && (
         <div
+          role="alert"
           style={{
-            background: '#fef2f2',
-            border: '1px solid #fecaca',
-            color: '#991b1b',
+            background: 'var(--danger-soft)',
+            border: '1px solid var(--danger-border)',
+            color: 'var(--danger)',
             padding: '10px 14px',
             borderRadius: 8,
             fontSize: 13,
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
+            gap: 10,
           }}
         >
-          <span>Share error: {shareError}</span>
-          <button type="button" onClick={() => setShareError(null)} style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: '#991b1b' }}>
+          <span>Error: {shareError}</span>
+          <button
+            type="button"
+            aria-label="Dismiss error"
+            onClick={() => setShareError(null)}
+            style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: 'var(--danger)', fontWeight: 700 }}
+          >
             ✕
           </button>
         </div>
@@ -160,14 +253,18 @@ export function LibraryView(props: LibraryViewProps) {
           }}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Share ${qrModal.title}`}
             onClick={(e) => e.stopPropagation()}
             style={{
               background: 'var(--bg-surface)',
+              border: '1px solid var(--border)',
               borderRadius: 14,
               padding: 24,
               width: 380,
               maxWidth: '90vw',
-              boxShadow: '0 20px 50px rgba(0,0,0,0.25)',
+              boxShadow: '0 20px 50px rgba(0,0,0,0.35)',
               display: 'flex',
               flexDirection: 'column',
               alignItems: 'center',
@@ -175,18 +272,20 @@ export function LibraryView(props: LibraryViewProps) {
             }}
           >
             <h3 style={{ margin: 0, fontSize: 17, textAlign: 'center' }}>{qrModal.title}</h3>
+            {/* Keep white backing behind dark QR SVG so cameras scan reliably even in Dark Mode */}
             <div
               style={{
                 border: '1px solid var(--border)',
                 borderRadius: 12,
                 padding: 10,
-                background: 'var(--bg-surface)',
+                background: '#FFFFFF',
               }}
               dangerouslySetInnerHTML={{ __html: qrModal.qrSvg }}
             />
             <div style={{ width: '100%', display: 'flex', gap: 6 }}>
               <input
                 readOnly
+                aria-label="Share URL"
                 value={qrModal.shareUrl}
                 style={{
                   flex: 1,
@@ -227,6 +326,7 @@ export function LibraryView(props: LibraryViewProps) {
                   borderRadius: 8,
                   border: '1px solid var(--border-strong)',
                   background: 'var(--bg-surface)',
+                  color: 'var(--ink)',
                   cursor: 'pointer',
                   fontSize: 13,
                 }}
@@ -239,8 +339,9 @@ export function LibraryView(props: LibraryViewProps) {
                 style={{
                   padding: '8px 14px',
                   borderRadius: 8,
-                  border: 'none',
+                  border: '1px solid var(--border)',
                   background: 'var(--bg-chrome)',
+                  color: 'var(--ink)',
                   cursor: 'pointer',
                   fontSize: 13,
                 }}
@@ -255,76 +356,114 @@ export function LibraryView(props: LibraryViewProps) {
       {props.recoverable.length > 0 && (
         <section
           style={{
-            background: '#fffbeb',
-            border: '1px solid #f59e0b',
+            background: 'var(--accent-soft)',
+            border: '1px solid var(--accent-border)',
             borderRadius: 10,
             padding: 14,
           }}
         >
-          <strong style={{ color: '#92400e', fontSize: 14 }}>
+          <strong style={{ color: 'var(--accent)', fontSize: 14 }}>
             Unsaved recordings detected ({props.recoverable.length})
           </strong>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
-            {props.recoverable.map((item) => (
-              <div
-                key={item.sessionId}
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  fontSize: 13,
-                }}
-              >
-                <span>
-                  Session <code>{item.sessionId}</code> · {item.segmentCount} segment(s) ·{' '}
-                  {formatBytes(item.totalSizeBytes)}
-                </span>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button
-                    type="button"
-                    disabled={busyId === item.sessionId}
-                    onClick={async () => {
-                      setBusyId(item.sessionId);
-                      try {
-                        await props.onRecover(item.sessionId);
-                      } finally {
-                        setBusyId(null);
-                      }
-                    }}
-                    style={{
-                      background: 'var(--accent-solid)',
-                      color: '#1C1C1E',
-                      border: 'none',
-                      borderRadius: 6,
-                      padding: '5px 10px',
-                      cursor: 'pointer',
-                    }}
-                  >
-                    {busyId === item.sessionId ? 'Recovering…' : 'Recover'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busyId === item.sessionId}
-                    onClick={() => void props.onDiscardRecoverable(item.sessionId)}
-                    style={{
-                      background: 'var(--bg-surface)',
-                      color: 'var(--ink-muted)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 6,
-                      padding: '5px 10px',
-                      cursor: 'pointer',
-                    }}
-                  >
-                    Discard
-                  </button>
+            {props.recoverable.map((item) => {
+              const discardKey = `discard:${item.sessionId}`;
+              return (
+                <div
+                  key={item.sessionId}
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    fontSize: 13,
+                    gap: 8,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span>
+                    Session <code>{item.sessionId}</code> · {item.segmentCount} segment(s) ·{' '}
+                    {formatBytes(item.totalSizeBytes)}
+                  </span>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      disabled={busyId === item.sessionId}
+                      onClick={async () => {
+                        setShareError(null);
+                        setBusyId(item.sessionId);
+                        try {
+                          await props.onRecover(item.sessionId);
+                        } catch (err) {
+                          setShareError(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setBusyId(null);
+                        }
+                      }}
+                      style={{
+                        background: 'var(--accent-solid)',
+                        color: '#1C1C1E',
+                        fontWeight: 600,
+                        border: 'none',
+                        borderRadius: 6,
+                        padding: '5px 10px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {busyId === item.sessionId ? 'Recovering…' : 'Recover'}
+                    </button>
+                    {confirmKey === discardKey ? (
+                      <button
+                        type="button"
+                        disabled={busyId === item.sessionId}
+                        onClick={async () => {
+                          setConfirmKey(null);
+                          setBusyId(item.sessionId);
+                          try {
+                            await props.onDiscardRecoverable(item.sessionId);
+                          } catch (err) {
+                            setShareError(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setBusyId(null);
+                          }
+                        }}
+                        style={{
+                          background: 'var(--danger-solid)',
+                          color: '#FFFFFF',
+                          fontWeight: 600,
+                          border: 'none',
+                          borderRadius: 6,
+                          padding: '5px 10px',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Confirm Discard
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busyId === item.sessionId}
+                        onClick={() => armConfirm(discardKey)}
+                        style={{
+                          background: 'var(--bg-surface)',
+                          color: 'var(--ink-secondary)',
+                          border: '1px solid var(--border-strong)',
+                          borderRadius: 6,
+                          padding: '5px 10px',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Discard
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}
 
-      {selected && (
+      {selected && selectedBadge && (
         <section
           style={{
             border: '1px solid var(--border)',
@@ -340,6 +479,7 @@ export function LibraryView(props: LibraryViewProps) {
               alignItems: 'center',
               marginBottom: 12,
               gap: 12,
+              flexWrap: 'wrap',
             }}
           >
             <div>
@@ -349,13 +489,16 @@ export function LibraryView(props: LibraryViewProps) {
                 {formatBytes(selected.sizeBytes)} · Local copy preserved
               </div>
             </div>
-            <div style={{ display: 'flex', gap: 8 }}>
-              {selected.share && selected.share.status === 'active' ? (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {selected.share &&
+              selectedBadge.kind !== 'expired' &&
+              selectedBadge.kind !== 'local_only' &&
+              selectedBadge.kind !== 'uploading' ? (
                 <>
                   <button
                     type="button"
                     onClick={() => void openExistingShareModal(selected)}
-                    style={{ padding: '6px 12px', borderRadius: 6, border: 'none', background: 'var(--accent-solid)', color: '#1C1C1E', fontWeight: 600, cursor: 'pointer' }}
+                    style={{ padding: '6px 12px', borderRadius: 6, border: 'none', background: 'var(--accent-solid)', color: '#1C1C1E', fontWeight: 600, fontSize: 13, cursor: 'pointer' }}
                   >
                     Copy Link / QR
                   </button>
@@ -365,7 +508,7 @@ export function LibraryView(props: LibraryViewProps) {
                       disabled={busyId === selected.id}
                       onClick={() => void handleShareClick(selected, 'byo')}
                       title="Upload to your BYO bucket while preserving this exact short URL"
-                      style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #bbf7d0', background: '#f0fdf4', color: 'var(--success)', fontWeight: 600, cursor: 'pointer' }}
+                      style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--success-border)', background: 'var(--success-soft)', color: 'var(--success)', fontWeight: 600, fontSize: 13, cursor: 'pointer' }}
                     >
                       Move to BYO
                     </button>
@@ -376,47 +519,63 @@ export function LibraryView(props: LibraryViewProps) {
                       disabled={busyId === selected.id}
                       onClick={() => void handleShareClick(selected, 'paid')}
                       title="Upgrade to permanent 2K hosting while preserving this exact short URL"
-                      style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--accent-border)', background: 'var(--accent-soft)', color: 'var(--accent)', fontWeight: 600, cursor: 'pointer' }}
+                      style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--accent-border)', background: 'var(--accent-soft)', color: 'var(--accent)', fontWeight: 600, fontSize: 13, cursor: 'pointer' }}
                     >
                       Move to Paid 2K
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => void props.onUnpublish(selected.id)}
-                    style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #fecaca', background: 'var(--bg-surface)', color: '#b91c1c', cursor: 'pointer' }}
-                  >
-                    Unpublish
-                  </button>
+                  {confirmKey === `unpublish:${selected.id}` ? (
+                    <button
+                      type="button"
+                      disabled={busyId === selected.id}
+                      onClick={() => void handleUnpublishConfirmed(selected.id)}
+                      style={{ padding: '6px 10px', borderRadius: 6, border: 'none', background: 'var(--danger-solid)', color: '#FFFFFF', fontWeight: 600, fontSize: 13, cursor: 'pointer' }}
+                    >
+                      Confirm Unpublish
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={busyId === selected.id}
+                      onClick={() => armConfirm(`unpublish:${selected.id}`)}
+                      style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--danger-border)', background: 'var(--bg-surface)', color: 'var(--danger)', fontSize: 13, cursor: 'pointer' }}
+                    >
+                      Unpublish
+                    </button>
+                  )}
                 </>
               ) : (
                 <button
                   type="button"
                   disabled={busyId === selected.id}
                   onClick={() => void handleShareClick(selected, defaultTier)}
-                  style={{ padding: '6px 12px', borderRadius: 6, border: 'none', background: 'var(--accent-solid)', color: '#1C1C1E', fontWeight: 600, cursor: 'pointer' }}
+                  style={{ padding: '6px 12px', borderRadius: 6, border: 'none', background: 'var(--accent-solid)', color: '#1C1C1E', fontWeight: 600, fontSize: 13, cursor: 'pointer' }}
                 >
-                  {busyId === selected.id ? 'Sharing…' : `Share (${defaultTier.toUpperCase()})`}
+                  {busyId === selected.id
+                    ? 'Sharing…'
+                    : selectedBadge.kind === 'expired'
+                      ? `Restore Link (${defaultTier.toUpperCase()})`
+                      : `Share (${defaultTier.toUpperCase()})`}
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => props.onEdit(selected.id)}
-                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', fontWeight: 600, cursor: 'pointer' }}
+                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', color: 'var(--ink)', fontWeight: 600, fontSize: 13, cursor: 'pointer' }}
               >
                 Edit
               </button>
               <button
                 type="button"
                 onClick={() => void props.onReveal(selected.id)}
-                style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer' }}
+                style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', color: 'var(--ink)', fontSize: 13, cursor: 'pointer' }}
               >
                 Reveal
               </button>
               <button
                 type="button"
                 onClick={() => props.onSelect(null)}
-                style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer' }}
+                style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', color: 'var(--ink)', fontSize: 13, cursor: 'pointer' }}
               >
                 Close
               </button>
@@ -431,15 +590,22 @@ export function LibraryView(props: LibraryViewProps) {
               poster={selected.thumbnailPath ? api.toMediaUrl(selected.thumbnailPath) : undefined}
               controls
               playsInline
+              onLoadedMetadata={(e) => {
+                e.currentTarget.playbackRate = speed;
+              }}
               style={{ width: '100%', maxHeight: 460, borderRadius: 10, background: '#000' }}
             />
           )}
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10, gap: 10, flexWrap: 'wrap' }}>
             <div style={{ fontSize: 13, color: 'var(--ink-secondary)' }}>
-              {selected.share?.status === 'active'
+              {selected.share &&
+              selectedBadge.kind !== 'expired' &&
+              selectedBadge.kind !== 'local_only'
                 ? `Shared link: ${selected.share.shareUrl}`
-                : 'Stored locally. Share anytime as Free (45d), BYO (Permanent 4K), or Paid ($10/mo 2K).'}
+                : selectedBadge.kind === 'expired'
+                  ? 'Free link expired. Click Restore Link to re-upload to the same short URL.'
+                  : 'Stored locally. Share anytime as Free (45d), BYO (Permanent 4K), or Paid ($10/mo 2K).'}
             </div>
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
               <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>Speed:</span>
@@ -469,6 +635,7 @@ export function LibraryView(props: LibraryViewProps) {
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
         <input
           type="search"
+          aria-label="Search local recordings"
           value={props.search}
           onChange={(e) => props.onSearchChange(e.target.value)}
           placeholder="Search local recordings…"
@@ -482,8 +649,8 @@ export function LibraryView(props: LibraryViewProps) {
             fontSize: 14,
           }}
         />
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <label style={{ fontSize: 13, color: '#374151', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <label style={{ fontSize: 13, color: 'var(--ink-secondary)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <span>Share via:</span>
             <select
               value={defaultTier}
@@ -507,6 +674,7 @@ export function LibraryView(props: LibraryViewProps) {
               borderRadius: 8,
               border: '1px solid var(--border-strong)',
               background: 'var(--bg-surface)',
+              color: 'var(--ink)',
               fontSize: 12,
               cursor: 'pointer',
             }}
@@ -520,9 +688,10 @@ export function LibraryView(props: LibraryViewProps) {
               padding: '8px 16px',
               borderRadius: 8,
               border: 'none',
-              background: '#dc2626',
-              color: '#fff',
+              background: 'var(--danger-solid)',
+              color: '#FFFFFF',
               fontWeight: 600,
+              fontSize: 13,
               cursor: 'pointer',
             }}
           >
@@ -536,7 +705,7 @@ export function LibraryView(props: LibraryViewProps) {
           style={{
             textAlign: 'center',
             padding: '48px 24px',
-            border: '1px dashed #d1d5db',
+            border: '1px dashed var(--border-strong)',
             borderRadius: 12,
             color: 'var(--ink-muted)',
           }}
@@ -554,6 +723,7 @@ export function LibraryView(props: LibraryViewProps) {
                 border: 'none',
                 background: 'var(--ink)',
                 color: 'var(--bg-surface)',
+                fontWeight: 600,
                 cursor: 'pointer',
               }}
             >
@@ -575,6 +745,12 @@ export function LibraryView(props: LibraryViewProps) {
             const isEditing = editingTitleId === rec.id;
             const prog = props.shareProgress[rec.id];
             const isSharing = prog && prog.stage !== 'done' && prog.stage !== 'error';
+            const delKey = `delete:${rec.id}`;
+            const isActivelyShared =
+              badge.kind === 'free_hosted' ||
+              badge.kind === 'expiring_soon' ||
+              badge.kind === 'byo' ||
+              badge.kind === 'paid';
 
             return (
               <article
@@ -588,20 +764,26 @@ export function LibraryView(props: LibraryViewProps) {
                   flexDirection: 'column',
                 }}
               >
-                <div
+                <button
+                  type="button"
                   onClick={() => props.onSelect(rec.id)}
+                  aria-label={`Play ${rec.title}`}
                   style={{
                     position: 'relative',
                     aspectRatio: '16 / 9',
-                    background: 'var(--ink)',
+                    width: '100%',
+                    padding: 0,
+                    border: 'none',
+                    background: '#1C1C1E',
                     cursor: 'pointer',
+                    display: 'block',
                   }}
                 >
                   {rec.thumbnailPath && api ? (
                     <img
                       src={api.toMediaUrl(rec.thumbnailPath)}
                       alt={rec.title}
-                      style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                      style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
                     />
                   ) : (
                     <div
@@ -611,7 +793,7 @@ export function LibraryView(props: LibraryViewProps) {
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        color: '#9ca3af',
+                        color: '#B8B8BE',
                         fontSize: 13,
                       }}
                     >
@@ -624,7 +806,7 @@ export function LibraryView(props: LibraryViewProps) {
                       right: 8,
                       bottom: 8,
                       background: 'rgba(0,0,0,0.78)',
-                      color: '#fff',
+                      color: '#FFFFFF',
                       fontSize: 11,
                       padding: '2px 6px',
                       borderRadius: 4,
@@ -633,28 +815,29 @@ export function LibraryView(props: LibraryViewProps) {
                   >
                     {formatDuration(rec.durationMs)}
                   </span>
-                </div>
+                </button>
 
                 <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
                   {isEditing ? (
                     <input
                       autoFocus
+                      maxLength={160}
                       value={draftTitle}
                       onChange={(e) => setDraftTitle(e.target.value)}
                       onBlur={() => void commitRename(rec.id)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') void commitRename(rec.id);
-                        if (e.key === 'Escape') setEditingTitleId(null);
+                        if (e.key === 'Escape') {
+                          renameCommittedRef.current = true;
+                          setEditingTitleId(null);
+                        }
                       }}
                       style={{ fontSize: 14, padding: '4px 6px', borderRadius: 4, border: '1px solid var(--accent-solid)' }}
                     />
                   ) : (
                     <div
                       title="Double-click to rename"
-                      onDoubleClick={() => {
-                        setEditingTitleId(rec.id);
-                        setDraftTitle(rec.title);
-                      }}
+                      onDoubleClick={() => startRename(rec)}
                       style={{
                         fontWeight: 600,
                         fontSize: 14,
@@ -684,15 +867,15 @@ export function LibraryView(props: LibraryViewProps) {
                   </div>
 
                   {isSharing && (
-                    <div style={{ fontSize: 12, color: '#0369a1' }}>
+                    <div style={{ fontSize: 12, color: 'var(--accent)' }}>
                       <div>{prog.message ?? 'Sharing…'}</div>
-                      <div style={{ height: 5, background: '#e0f2fe', borderRadius: 999, marginTop: 4, overflow: 'hidden' }}>
-                        <div style={{ width: `${prog.percent}%`, height: '100%', background: '#0284c7' }} />
+                      <div style={{ height: 5, background: 'var(--accent-soft)', borderRadius: 999, marginTop: 4, overflow: 'hidden' }}>
+                        <div style={{ width: `${prog.percent}%`, height: '100%', background: 'var(--accent-solid)' }} />
                       </div>
                     </div>
                   )}
 
-                  <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
+                  <div style={{ display: 'flex', gap: 6, marginTop: 2, flexWrap: 'wrap' }}>
                     {rec.share && badge.kind !== 'expired' && badge.kind !== 'local_only' ? (
                       <button
                         type="button"
@@ -715,34 +898,48 @@ export function LibraryView(props: LibraryViewProps) {
                     <button
                       type="button"
                       onClick={() => props.onEdit(rec.id)}
-                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', fontWeight: 600, cursor: 'pointer' }}
+                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', color: 'var(--ink)', fontWeight: 600, cursor: 'pointer' }}
                     >
                       Edit
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setEditingTitleId(rec.id);
-                        setDraftTitle(rec.title);
-                      }}
-                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer' }}
+                      onClick={() => startRename(rec)}
+                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', color: 'var(--ink)', cursor: 'pointer' }}
                     >
                       Rename
                     </button>
                     <button
                       type="button"
                       onClick={() => void props.onReveal(rec.id)}
-                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer' }}
+                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', color: 'var(--ink)', cursor: 'pointer' }}
                     >
                       Folder
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => void props.onDelete(rec.id)}
-                      style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid #fecaca', background: 'var(--bg-surface)', color: '#dc2626', cursor: 'pointer' }}
-                    >
-                      Delete
-                    </button>
+                    {confirmKey === delKey ? (
+                      <button
+                        type="button"
+                        disabled={busyId === rec.id}
+                        onClick={() => void handleDeleteConfirmed(rec.id)}
+                        title={
+                          isActivelyShared
+                            ? 'Deletes local copy only; shared link stays live until unpublished'
+                            : 'Permanently delete local recording'
+                        }
+                        style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: 'none', background: 'var(--danger-solid)', color: '#FFFFFF', fontWeight: 600, cursor: 'pointer' }}
+                      >
+                        {isActivelyShared ? 'Delete Local?' : 'Confirm?'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busyId === rec.id}
+                        onClick={() => armConfirm(delKey)}
+                        style={{ padding: '5px 8px', fontSize: 12, borderRadius: 6, border: '1px solid var(--danger-border)', background: 'var(--bg-surface)', color: 'var(--danger)', cursor: 'pointer' }}
+                      >
+                        Delete
+                      </button>
+                    )}
                   </div>
                 </div>
               </article>

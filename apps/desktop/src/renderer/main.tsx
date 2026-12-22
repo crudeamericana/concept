@@ -6,6 +6,12 @@ import { BubbleView } from './BubbleView.js';
 import { HudView } from './HudView.js';
 import { RegionSelectorView } from './RegionSelectorView.js';
 
+const OVERLAY_HASHES = new Set(['#/bubble', '#/hud', '#/region']);
+if (OVERLAY_HASHES.has(window.location.hash)) {
+  document.documentElement.classList.add('yarn-overlay');
+  document.body.classList.add('yarn-overlay');
+}
+
 function RootRouter() {
   const hash = window.location.hash;
   if (hash === '#/bubble') return <BubbleView />;

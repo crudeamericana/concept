@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
   PLAYBACK_SPEEDS,
   computeEditedDurationMs,
@@ -21,6 +21,96 @@ interface EditorViewProps {
   onOpenAiModels: () => void;
   onSaved: () => Promise<void>;
   onShareAfterSave: (recordingId: string) => Promise<void>;
+  onDirtyChange?: (dirty: boolean) => void;
+}
+
+interface EdlHistoryState {
+  edl: ProjectEdl;
+  past: ProjectEdl[];
+  future: ProjectEdl[];
+  dirty: boolean;
+}
+
+type EdlHistoryAction =
+  | { type: 'LOAD'; edl: ProjectEdl }
+  | { type: 'COMMIT'; edl: ProjectEdl }
+  | { type: 'BEGIN_DRAG' }
+  | { type: 'PREVIEW_DRAG'; edl: ProjectEdl }
+  | { type: 'UNDO' }
+  | { type: 'REDO' }
+  | { type: 'MARK_SAVED' };
+
+function makeDefaultEdl(durationMs: number): ProjectEdl {
+  return {
+    version: 1,
+    speed: 1,
+    audioCleanup: false,
+    keepSegments: [{ startMs: 0, endMs: Math.max(100, durationMs) }],
+  };
+}
+
+function edlEquals(a: ProjectEdl, b: ProjectEdl): boolean {
+  if (a.speed !== b.speed || a.audioCleanup !== b.audioCleanup) return false;
+  if (a.keepSegments.length !== b.keepSegments.length) return false;
+  for (let i = 0; i < a.keepSegments.length; i++) {
+    if (
+      a.keepSegments[i]!.startMs !== b.keepSegments[i]!.startMs ||
+      a.keepSegments[i]!.endMs !== b.keepSegments[i]!.endMs
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function edlHistoryReducer(state: EdlHistoryState, action: EdlHistoryAction): EdlHistoryState {
+  switch (action.type) {
+    case 'LOAD':
+      return { edl: action.edl, past: [], future: [], dirty: false };
+    case 'COMMIT':
+      if (edlEquals(state.edl, action.edl)) return state;
+      return {
+        edl: action.edl,
+        past: [...state.past.slice(-39), state.edl],
+        future: [],
+        dirty: true,
+      };
+    case 'BEGIN_DRAG':
+      return {
+        ...state,
+        past: [...state.past.slice(-39), state.edl],
+        future: [],
+      };
+    case 'PREVIEW_DRAG':
+      if (edlEquals(state.edl, action.edl)) return state;
+      return {
+        ...state,
+        edl: action.edl,
+        dirty: true,
+      };
+    case 'UNDO': {
+      const prev = state.past[state.past.length - 1];
+      if (!prev) return state;
+      return {
+        edl: prev,
+        past: state.past.slice(0, -1),
+        future: [state.edl, ...state.future],
+        dirty: true,
+      };
+    }
+    case 'REDO': {
+      const next = state.future[0];
+      if (!next) return state;
+      return {
+        edl: next,
+        past: [...state.past, state.edl],
+        future: state.future.slice(1),
+        dirty: true,
+      };
+    }
+    case 'MARK_SAVED':
+      return { ...state, dirty: false };
+  }
 }
 
 function formatMs(ms: number): string {
@@ -38,25 +128,25 @@ export function EditorView({
   onOpenAiModels,
   onSaved,
   onShareAfterSave,
+  onDirtyChange,
 }: EditorViewProps) {
   const api = window.yarn;
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
+  const draggingTrimRef = useRef(false);
 
   const [durationMs, setDurationMs] = useState<number>(Math.max(100, recording.durationMs));
   const [currentMs, setCurrentMs] = useState<number>(0);
   const [waveform, setWaveform] = useState<number[]>([]);
   const [selectedSegIndex, setSelectedSegIndex] = useState<number>(0);
 
-  const [edl, setEdl] = useState<ProjectEdl>({
-    version: 1,
-    speed: 1,
-    audioCleanup: false,
-    keepSegments: [{ startMs: 0, endMs: Math.max(100, recording.durationMs) }],
-  });
-  const [past, setPast] = useState<ProjectEdl[]>([]);
-  const [future, setFuture] = useState<ProjectEdl[]>([]);
-  const [dirty, setDirty] = useState(false);
+  const [history, dispatch] = useReducer(edlHistoryReducer, undefined, () => ({
+    edl: makeDefaultEdl(recording.durationMs),
+    past: [],
+    future: [],
+    dirty: false,
+  }));
+  const { edl, past, future, dirty } = history;
 
   // Phase 4: On-Device AI state
   const [transcript, setTranscript] = useState<Transcript | null>(null);
@@ -67,21 +157,29 @@ export function EditorView({
 
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [sharing, setSharing] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string>(
     'Non-destructive edits are stored in project.json. Your original master recording is never overwritten.'
   );
   const [lastExport, setLastExport] = useState<SpikeExportResult | null>(null);
 
   useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(() => {
     if (!api) return;
     let cancelled = false;
+    setDurationMs(Math.max(100, recording.durationMs));
+    setCurrentMs(0);
+    setSelectedSegIndex(0);
+    setSelectedWordIds(new Set());
+    setLastClickedWordIdx(null);
+    setLastExport(null);
 
     void api.getProjectEdl(recording.id).then((loaded) => {
       if (cancelled) return;
-      setEdl(loaded);
-      setPast([]);
-      setFuture([]);
-      setDirty(false);
+      dispatch({ type: 'LOAD', edl: loaded });
     });
 
     void api.getWaveformPeaks(recording.id, 120).then((peaks) => {
@@ -95,7 +193,7 @@ export function EditorView({
     return () => {
       cancelled = true;
     };
-  }, [api, recording.id]);
+  }, [api, recording.id, recording.durationMs]);
 
   // Keep live video playback rate synced to EDL speed
   useEffect(() => {
@@ -104,49 +202,83 @@ export function EditorView({
     }
   }, [edl.speed]);
 
-  const commitEdlChange = useCallback(
-    (next: ProjectEdl) => {
-      setPast((prev) => [...prev.slice(-39), edl]);
-      setFuture([]);
-      setEdl(next);
-      setDirty(true);
-    },
-    [edl]
-  );
+  const commitEdlChange = useCallback((next: ProjectEdl) => {
+    dispatch({ type: 'COMMIT', edl: next });
+  }, []);
 
   const undo = useCallback(() => {
-    setPast((prev) => {
-      const last = prev[prev.length - 1];
-      if (!last) return prev;
-      setFuture((f) => [edl, ...f]);
-      setEdl(last);
-      setDirty(true);
-      return prev.slice(0, -1);
-    });
-  }, [edl]);
+    dispatch({ type: 'UNDO' });
+  }, []);
 
   const redo = useCallback(() => {
-    setFuture((prev) => {
-      const next = prev[0];
-      if (!next) return prev;
-      setPast((p) => [...p, edl]);
-      setEdl(next);
-      setDirty(true);
-      return prev.slice(1);
-    });
-  }, [edl]);
+    dispatch({ type: 'REDO' });
+  }, []);
+
+  const enforceKeepSegments = useCallback(
+    (el: HTMLVideoElement) => {
+      const ms = Math.round(el.currentTime * 1000);
+      setCurrentMs(ms);
+      if (el.paused) return;
+
+      const nextJump = findNextKeptTimeMs(edl.keepSegments, ms);
+      if (nextJump === 'end') {
+        el.pause();
+        const firstStart = edl.keepSegments[0]?.startMs ?? 0;
+        el.currentTime = firstStart / 1000;
+        setCurrentMs(firstStart);
+      } else if (nextJump !== null) {
+        el.currentTime = nextJump / 1000;
+        setCurrentMs(nextJump);
+      }
+    },
+    [edl.keepSegments]
+  );
+
+  // Smooth 60fps requestAnimationFrame cut-skipping loop while playing (4x tighter than timeupdate)
+  const [playing, setPlaying] = useState(false);
+  useEffect(() => {
+    if (!playing) return;
+    let rafId = 0;
+    const tick = () => {
+      const el = videoRef.current;
+      if (el && !el.paused) {
+        enforceKeepSegments(el);
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [playing, enforceKeepSegments]);
 
   // Keyboard shortcuts: Undo / Redo / Space play-pause
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) redo();
         else undo();
-      } else if (e.key === ' ') {
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        redo();
+      } else if (
+        e.key === ' ' &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        target?.tagName !== 'BUTTON' &&
+        target?.tagName !== 'VIDEO'
+      ) {
         e.preventDefault();
         const el = videoRef.current;
         if (!el) return;
@@ -167,29 +299,26 @@ export function EditorView({
     [transcript]
   );
 
+  // Only count filler/pause intervals that overlap currently kept segments
+  const activeFillerIntervals = useMemo(() => {
+    if (!detectedCleanup) return [];
+    return detectedCleanup.fillerIntervals.filter((interval) =>
+      edl.keepSegments.some((seg) => seg.startMs < interval.endMs && seg.endMs > interval.startMs)
+    );
+  }, [detectedCleanup, edl.keepSegments]);
+
+  const activePauseIntervals = useMemo(() => {
+    if (!detectedCleanup) return [];
+    return detectedCleanup.pauseIntervals.filter((interval) =>
+      edl.keepSegments.some((seg) => seg.startMs < interval.endMs && seg.endMs > interval.startMs)
+    );
+  }, [detectedCleanup, edl.keepSegments]);
+
   function seekTo(ms: number) {
     const clamped = Math.max(0, Math.min(durationMs, ms));
     setCurrentMs(clamped);
     if (videoRef.current) {
       videoRef.current.currentTime = clamped / 1000;
-    }
-  }
-
-  function handleTimeUpdate(el: HTMLVideoElement) {
-    const ms = Math.round(el.currentTime * 1000);
-    setCurrentMs(ms);
-
-    if (!el.paused) {
-      const nextJump = findNextKeptTimeMs(edl.keepSegments, ms);
-      if (nextJump === 'end') {
-        el.pause();
-        const firstStart = edl.keepSegments[0]?.startMs ?? 0;
-        el.currentTime = firstStart / 1000;
-        setCurrentMs(firstStart);
-      } else if (nextJump !== null) {
-        el.currentTime = nextJump / 1000;
-        setCurrentMs(nextJump);
-      }
     }
   }
 
@@ -205,7 +334,7 @@ export function EditorView({
     setSaving(true);
     try {
       await api.saveProjectEdl(recording.id, edl);
-      setDirty(false);
+      dispatch({ type: 'MARK_SAVED' });
       setStatusMessage('Saved edits to project.json.');
       await onSaved();
       return true;
@@ -224,9 +353,10 @@ export function EditorView({
 
     setExporting(true);
     setLastExport(null);
-    setStatusMessage('Rendering edited faststart MP4…');
+    setStatusMessage('Rendering full-quality faststart MP4 locally…');
     try {
-      const result = await api.exportEditedRecording(recording.id, 'free');
+      // Use 'byo' tier for local disk exports so 1440p/4K recordings preserve full native quality
+      const result = await api.exportEditedRecording(recording.id, 'byo');
       setLastExport(result);
       setStatusMessage(
         `Exported edited MP4 (${result.encoderUsed}, faststart=${result.faststartVerified ? 'verified' : 'no'}, ${formatMs(result.durationMs)})`
@@ -239,9 +369,15 @@ export function EditorView({
   }
 
   async function handleSaveAndShare() {
-    const ok = dirty ? await handleSave() : true;
-    if (!ok) return;
-    await onShareAfterSave(recording.id);
+    if (sharing) return;
+    setSharing(true);
+    try {
+      const ok = dirty ? await handleSave() : true;
+      if (!ok) return;
+      await onShareAfterSave(recording.id);
+    } finally {
+      setSharing(false);
+    }
   }
 
   async function handleGenerateTranscript() {
@@ -310,9 +446,11 @@ export function EditorView({
     return detectedCleanup.fillerIntervals.some((r) => mid >= r.startMs && mid <= r.endMs);
   };
 
+  const safeSelectedSegIndex = Math.min(selectedSegIndex, Math.max(0, edl.keepSegments.length - 1));
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           <button
             type="button"
@@ -322,7 +460,9 @@ export function EditorView({
               borderRadius: 8,
               border: '1px solid var(--border-strong)',
               background: 'var(--bg-surface)',
+              color: 'var(--ink)',
               cursor: 'pointer',
+              fontSize: 13,
             }}
           >
             ← Library
@@ -337,12 +477,12 @@ export function EditorView({
           </div>
         </div>
 
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button
             type="button"
             disabled={past.length === 0}
             onClick={undo}
-            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: past.length ? 'pointer' : 'not-allowed' }}
+            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', color: 'var(--ink)', fontSize: 12, cursor: 'pointer' }}
           >
             Undo
           </button>
@@ -350,21 +490,14 @@ export function EditorView({
             type="button"
             disabled={future.length === 0}
             onClick={redo}
-            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: future.length ? 'pointer' : 'not-allowed' }}
+            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', color: 'var(--ink)', fontSize: 12, cursor: 'pointer' }}
           >
             Redo
           </button>
           <button
             type="button"
-            onClick={() =>
-              commitEdlChange({
-                version: 1,
-                speed: 1,
-                audioCleanup: false,
-                keepSegments: [{ startMs: 0, endMs: durationMs }],
-              })
-            }
-            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer' }}
+            onClick={() => commitEdlChange(makeDefaultEdl(durationMs))}
+            style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', color: 'var(--ink)', fontSize: 12, cursor: 'pointer' }}
           >
             Reset
           </button>
@@ -375,10 +508,11 @@ export function EditorView({
             style={{
               padding: '6px 12px',
               borderRadius: 6,
-              border: '1px solid var(--border-strong)',
-              background: dirty ? '#111827' : '#f3f4f6',
-              color: dirty ? '#fff' : '#9ca3af',
+              border: `1px solid ${dirty ? 'transparent' : 'var(--border)'}`,
+              background: dirty ? 'var(--ink)' : 'var(--bg-chrome)',
+              color: dirty ? 'var(--bg-surface)' : 'var(--ink-muted)',
               fontWeight: 600,
+              fontSize: 12,
               cursor: dirty ? 'pointer' : 'default',
             }}
           >
@@ -395,8 +529,16 @@ export function EditorView({
           poster={recording.thumbnailPath ? api.toMediaUrl(recording.thumbnailPath) : undefined}
           controls
           playsInline
-          onTimeUpdate={(e) => handleTimeUpdate(e.currentTarget)}
+          onPlay={(e) => {
+            e.currentTarget.playbackRate = edl.speed;
+            setPlaying(true);
+            enforceKeepSegments(e.currentTarget);
+          }}
+          onPause={() => setPlaying(false)}
+          onEnded={() => setPlaying(false)}
+          onTimeUpdate={(e) => enforceKeepSegments(e.currentTarget)}
           onLoadedMetadata={(e) => {
+            e.currentTarget.playbackRate = edl.speed;
             if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
               const ms = Math.round(e.currentTarget.duration * 1000);
               setDurationMs(ms);
@@ -408,8 +550,8 @@ export function EditorView({
 
       {/* Waveform Timeline */}
       <section style={{ border: '1px solid var(--border)', borderRadius: 12, padding: 14, background: 'var(--bg-subtle)' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, fontSize: 13 }}>
-          <strong>Playhead: {formatMs(currentMs)}</strong>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, fontSize: 13, gap: 8, flexWrap: 'wrap' }}>
+          <strong style={{ fontVariantNumeric: 'tabular-nums' }}>Playhead: {formatMs(currentMs)}</strong>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button
               type="button"
@@ -419,7 +561,7 @@ export function EditorView({
                   keepSegments: trimEdlBounds(edl.keepSegments, currentMs, outerEndMs),
                 })
               }
-              style={{ padding: '5px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer', fontSize: 12 }}
+              style={{ padding: '5px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', color: 'var(--ink)', cursor: 'pointer', fontSize: 12 }}
             >
               Trim Start Here
             </button>
@@ -431,7 +573,7 @@ export function EditorView({
                   keepSegments: trimEdlBounds(edl.keepSegments, outerStartMs, currentMs),
                 })
               }
-              style={{ padding: '5px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', cursor: 'pointer', fontSize: 12 }}
+              style={{ padding: '5px 10px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', color: 'var(--ink)', cursor: 'pointer', fontSize: 12 }}
             >
               Trim End Here
             </button>
@@ -451,17 +593,17 @@ export function EditorView({
               type="button"
               disabled={edl.keepSegments.length <= 1}
               onClick={() => {
-                const nextSegs = removeSegmentAt(edl.keepSegments, selectedSegIndex);
-                setSelectedSegIndex(Math.max(0, selectedSegIndex - 1));
+                const nextSegs = removeSegmentAt(edl.keepSegments, safeSelectedSegIndex);
+                setSelectedSegIndex(Math.max(0, safeSelectedSegIndex - 1));
                 commitEdlChange({ ...edl, keepSegments: nextSegs });
               }}
               style={{
                 padding: '5px 10px',
                 borderRadius: 6,
-                border: '1px solid #fecaca',
+                border: '1px solid var(--danger-border)',
                 background: 'var(--bg-surface)',
-                color: edl.keepSegments.length <= 1 ? '#9ca3af' : '#dc2626',
-                cursor: edl.keepSegments.length <= 1 ? 'not-allowed' : 'pointer',
+                color: 'var(--danger)',
+                cursor: 'pointer',
                 fontSize: 12,
               }}
             >
@@ -512,13 +654,13 @@ export function EditorView({
               bottom: 0,
               left: `${Math.min(100, Math.max(0, (currentMs / durationMs) * 100))}%`,
               width: 2,
-              background: '#dc2626',
+              background: 'var(--danger)',
               pointerEvents: 'none',
             }}
           />
         </div>
 
-        {/* Trim Sliders */}
+        {/* Trim Sliders (single undo snapshot per drag gesture) */}
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginTop: 12, fontSize: 12 }}>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
             <span>Trim Start: {formatMs(outerStartMs)}</span>
@@ -528,12 +670,29 @@ export function EditorView({
               max={Math.max(0, outerEndMs - 200)}
               step={50}
               value={outerStartMs}
+              onPointerDown={() => {
+                if (!draggingTrimRef.current) {
+                  draggingTrimRef.current = true;
+                  dispatch({ type: 'BEGIN_DRAG' });
+                }
+              }}
+              onPointerUp={() => {
+                draggingTrimRef.current = false;
+              }}
+              onBlur={() => {
+                draggingTrimRef.current = false;
+              }}
               onChange={(e) => {
                 const nextStart = Number(e.target.value);
-                commitEdlChange({
+                const nextEdl: ProjectEdl = {
                   ...edl,
                   keepSegments: trimEdlBounds(edl.keepSegments, nextStart, outerEndMs),
-                });
+                };
+                if (draggingTrimRef.current) {
+                  dispatch({ type: 'PREVIEW_DRAG', edl: nextEdl });
+                } else {
+                  commitEdlChange(nextEdl);
+                }
                 seekTo(nextStart);
               }}
             />
@@ -546,12 +705,29 @@ export function EditorView({
               max={durationMs}
               step={50}
               value={outerEndMs}
+              onPointerDown={() => {
+                if (!draggingTrimRef.current) {
+                  draggingTrimRef.current = true;
+                  dispatch({ type: 'BEGIN_DRAG' });
+                }
+              }}
+              onPointerUp={() => {
+                draggingTrimRef.current = false;
+              }}
+              onBlur={() => {
+                draggingTrimRef.current = false;
+              }}
               onChange={(e) => {
                 const nextEnd = Number(e.target.value);
-                commitEdlChange({
+                const nextEdl: ProjectEdl = {
                   ...edl,
                   keepSegments: trimEdlBounds(edl.keepSegments, outerStartMs, nextEnd),
-                });
+                };
+                if (draggingTrimRef.current) {
+                  dispatch({ type: 'PREVIEW_DRAG', edl: nextEdl });
+                } else {
+                  commitEdlChange(nextEdl);
+                }
                 seekTo(Math.max(outerStartMs, nextEnd - 500));
               }}
             />
@@ -571,8 +747,9 @@ export function EditorView({
               style={{
                 padding: '4px 10px',
                 borderRadius: 999,
-                border: selectedSegIndex === idx ? '2px solid var(--accent-solid)' : '1px solid var(--border-strong)',
-                background: selectedSegIndex === idx ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                border: safeSelectedSegIndex === idx ? '2px solid var(--accent-solid)' : '1px solid var(--border-strong)',
+                background: safeSelectedSegIndex === idx ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                color: 'var(--ink)',
                 fontSize: 12,
                 cursor: 'pointer',
               }}
@@ -584,9 +761,9 @@ export function EditorView({
       </section>
 
       {/* Phase 4: On-Device AI Tools & Edit-by-Transcript */}
-      <section style={{ border: '1px solid var(--border)', borderRadius: 12, padding: 14, background: 'var(--bg-surface)' }}>
+      <section className="yarn-panel">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 10 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <strong style={{ fontSize: 14 }}>On-Device AI &amp; Edit-by-Transcript</strong>
             <label style={{ fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <input
@@ -627,6 +804,7 @@ export function EditorView({
                   borderRadius: 6,
                   border: '1px solid var(--border-strong)',
                   background: 'var(--bg-surface)',
+                  color: 'var(--ink)',
                   fontSize: 12,
                   cursor: 'pointer',
                 }}
@@ -643,6 +821,7 @@ export function EditorView({
                 borderRadius: 6,
                 border: '1px solid var(--border-strong)',
                 background: 'var(--bg-surface)',
+                color: 'var(--ink)',
                 fontSize: 12,
                 cursor: 'pointer',
               }}
@@ -663,48 +842,71 @@ export function EditorView({
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', fontSize: 12 }}>
               <button
                 type="button"
-                disabled={!detectedCleanup || detectedCleanup.fillerIntervals.length === 0}
+                disabled={activeFillerIntervals.length === 0}
                 onClick={() =>
-                  detectedCleanup &&
                   cutWordIntervals(
-                    detectedCleanup.fillerIntervals,
-                    `${detectedCleanup.fillerIntervals.length} filler word(s)`
+                    activeFillerIntervals,
+                    `${activeFillerIntervals.length} filler word(s)`
                   )
                 }
-                style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid #fcd34d', background: '#fffbeb', color: '#92400e', cursor: 'pointer' }}
+                style={{
+                  padding: '4px 10px',
+                  borderRadius: 6,
+                  border: '1px solid var(--accent-border)',
+                  background: 'var(--accent-soft)',
+                  color: 'var(--accent)',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
               >
-                Remove Fillers ({detectedCleanup?.fillerIntervals.length ?? 0})
+                Remove Fillers ({activeFillerIntervals.length})
               </button>
 
               <button
                 type="button"
-                disabled={!detectedCleanup || detectedCleanup.pauseIntervals.length === 0}
+                disabled={activePauseIntervals.length === 0}
                 onClick={() =>
-                  detectedCleanup &&
                   cutWordIntervals(
-                    detectedCleanup.pauseIntervals,
-                    `${detectedCleanup.pauseIntervals.length} long pause(s)`
+                    activePauseIntervals,
+                    `${activePauseIntervals.length} long pause(s)`
                   )
                 }
-                style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid #bae6fd', background: '#f0f9ff', color: '#0369a1', cursor: 'pointer' }}
+                style={{
+                  padding: '4px 10px',
+                  borderRadius: 6,
+                  border: '1px solid var(--border-strong)',
+                  background: 'var(--bg-chrome)',
+                  color: 'var(--ink)',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
               >
-                Remove Long Pauses ({detectedCleanup?.pauseIntervals.length ?? 0})
+                Remove Long Pauses ({activePauseIntervals.length})
               </button>
 
               {selectedWordIds.size > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const selected = transcript.words.filter((w) => selectedWordIds.has(w.id));
-                    cutWordIntervals(
-                      selected.map((w) => ({ startMs: w.startMs, endMs: w.endMs })),
-                      `${selected.length} selected word(s)`
-                    );
-                  }}
-                  style={{ padding: '4px 10px', borderRadius: 6, border: 'none', background: '#dc2626', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
-                >
-                  Cut {selectedWordIds.size} Selected Word{selectedWordIds.size === 1 ? '' : 's'}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const selected = transcript.words.filter((w) => selectedWordIds.has(w.id));
+                      cutWordIntervals(
+                        selected.map((w) => ({ startMs: w.startMs, endMs: w.endMs })),
+                        `${selected.length} selected word(s)`
+                      );
+                    }}
+                    style={{ padding: '4px 10px', borderRadius: 6, border: 'none', background: 'var(--danger-solid)', color: '#FFFFFF', fontWeight: 600, cursor: 'pointer' }}
+                  >
+                    Cut {selectedWordIds.size} Selected Word{selectedWordIds.size === 1 ? '' : 's'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedWordIds(new Set())}
+                    style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid var(--border-strong)', background: 'var(--bg-surface)', color: 'var(--ink-secondary)', cursor: 'pointer' }}
+                  >
+                    Clear Selection
+                  </button>
+                </>
               )}
 
               <span style={{ color: 'var(--ink-muted)' }}>
@@ -757,13 +959,14 @@ export function EditorView({
                     style={{
                       border: isSelected ? '1px solid var(--accent-solid)' : '1px solid transparent',
                       background: isSelected
-                        ? '#dbeafe'
+                        ? 'var(--accent-soft)'
                         : isPlaying
-                          ? '#e0e7ff'
+                          ? 'var(--bg-chrome)'
                           : filler && kept
-                            ? '#fef3c7'
+                            ? 'var(--danger-soft)'
                             : 'transparent',
-                      color: kept ? '#111827' : '#9ca3af',
+                      color: kept ? 'var(--ink)' : 'var(--ink-muted)',
+                      fontWeight: isPlaying ? 600 : 400,
                       textDecoration: kept ? 'none' : 'line-through',
                       borderRadius: 4,
                       padding: '1px 4px',
@@ -783,18 +986,16 @@ export function EditorView({
 
       {/* Speed & Export Actions */}
       <section
+        className="yarn-panel"
         style={{
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
           flexWrap: 'wrap',
           gap: 12,
-          border: '1px solid var(--border)',
-          borderRadius: 12,
-          padding: 14,
         }}
       >
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
           <span style={{ fontSize: 13, fontWeight: 600 }}>Playback Speed:</span>
           {PLAYBACK_SPEEDS.map((s: PlaybackSpeed) => (
             <button
@@ -817,17 +1018,19 @@ export function EditorView({
           ))}
         </div>
 
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button
             type="button"
-            disabled={exporting}
+            disabled={exporting || sharing}
             onClick={() => void handleExportLocal()}
             style={{
               padding: '8px 14px',
               borderRadius: 8,
               border: '1px solid var(--border-strong)',
               background: 'var(--bg-surface)',
+              color: 'var(--ink)',
               fontWeight: 600,
+              fontSize: 13,
               cursor: 'pointer',
             }}
           >
@@ -835,7 +1038,7 @@ export function EditorView({
           </button>
           <button
             type="button"
-            disabled={exporting}
+            disabled={exporting || sharing}
             onClick={() => void handleSaveAndShare()}
             style={{
               padding: '8px 16px',
@@ -844,10 +1047,11 @@ export function EditorView({
               background: 'var(--accent-solid)',
               color: '#1C1C1E',
               fontWeight: 600,
+              fontSize: 13,
               cursor: 'pointer',
             }}
           >
-            Save &amp; Share Instant Link
+            {sharing ? 'Sharing…' : 'Save & Share Instant Link'}
           </button>
         </div>
       </section>

@@ -10,10 +10,10 @@ function formatElapsed(ms: number): string {
 
 export function HudView() {
   const [hud, setHud] = useState<RecorderHudState>({
-    phase: 'recording',
+    phase: 'idle',
     elapsedMs: 0,
     countdownRemaining: 0,
-    segmentCount: 1,
+    segmentCount: 0,
     muted: false,
   });
 
@@ -32,6 +32,7 @@ export function HudView() {
   }
 
   const noDragStyle = { WebkitAppRegion: 'no-drag' } as React.CSSProperties;
+  const isLive = hud.phase === 'recording' || hud.phase === 'paused';
 
   return (
     <div
@@ -44,31 +45,32 @@ export function HudView() {
         padding: '0 14px',
         gap: 8,
         borderRadius: 999,
-        background: 'rgba(17, 24, 39, 0.94)',
-        color: '#fff',
-        fontFamily: 'system-ui, sans-serif',
+        background: 'rgba(28, 28, 30, 0.95)',
+        color: '#F4F3EF',
+        fontFamily: 'var(--font-sans)',
         fontSize: 13,
         boxSizing: 'border-box',
-        border: '1px solid rgba(255, 255, 255, 0.16)',
+        border: '1px solid rgba(255, 255, 255, 0.14)',
         WebkitAppRegion: 'drag',
       } as React.CSSProperties}
     >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 92 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 108 }}>
         <span
           style={{
             width: 10,
             height: 10,
             borderRadius: '50%',
+            flexShrink: 0,
             background:
               hud.phase === 'paused'
-                ? '#f59e0b'
+                ? '#E0A422'
                 : hud.phase === 'countdown'
-                  ? '#38bdf8'
-                  : '#ef4444',
+                  ? '#F0BA49'
+                  : '#EF4444',
             display: 'inline-block',
           }}
         />
-        <strong style={{ fontVariantNumeric: 'tabular-nums' }}>
+        <strong style={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
           {hud.phase === 'countdown'
             ? `Starting in ${hud.countdownRemaining}…`
             : hud.phase === 'paused'
@@ -78,22 +80,24 @@ export function HudView() {
       </div>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, ...noDragStyle }}>
-        <button
-          type="button"
-          onClick={() => trigger('toggle-mute')}
-          title={hud.muted ? 'Unmute mic' : 'Mute mic'}
-          style={{
-            background: hud.muted ? '#b91c1c' : 'rgba(255,255,255,0.12)',
-            color: '#fff',
-            border: 'none',
-            borderRadius: 6,
-            padding: '5px 8px',
-            fontSize: 12,
-            cursor: 'pointer',
-          }}
-        >
-          {hud.muted ? 'Muted' : 'Mic'}
-        </button>
+        {isLive && (
+          <button
+            type="button"
+            onClick={() => trigger('toggle-mute')}
+            title={hud.muted ? 'Unmute mic' : 'Mute mic'}
+            style={{
+              background: hud.muted ? '#C62828' : 'rgba(255,255,255,0.12)',
+              color: '#FFFFFF',
+              border: 'none',
+              borderRadius: 6,
+              padding: '5px 8px',
+              fontSize: 12,
+              cursor: 'pointer',
+            }}
+          >
+            {hud.muted ? 'Muted' : 'Mic'}
+          </button>
+        )}
 
         {hud.phase === 'recording' ? (
           <button
@@ -101,7 +105,7 @@ export function HudView() {
             onClick={() => trigger('pause')}
             style={{
               background: 'rgba(255,255,255,0.14)',
-              color: '#fff',
+              color: '#FFFFFF',
               border: 'none',
               borderRadius: 6,
               padding: '5px 10px',
@@ -116,11 +120,12 @@ export function HudView() {
             type="button"
             onClick={() => trigger('resume')}
             style={{
-              background: '#C88A16',
-              color: '#fff',
+              background: '#E0A422',
+              color: '#1C1C1E',
               border: 'none',
               borderRadius: 6,
               padding: '5px 10px',
+              fontWeight: 600,
               fontSize: 12,
               cursor: 'pointer',
             }}
@@ -129,53 +134,59 @@ export function HudView() {
           </button>
         ) : null}
 
-        <button
-          type="button"
-          onClick={() => trigger('restart')}
-          style={{
-            background: 'rgba(255,255,255,0.12)',
-            color: '#fff',
-            border: 'none',
-            borderRadius: 6,
-            padding: '5px 8px',
-            fontSize: 12,
-            cursor: 'pointer',
-          }}
-        >
-          Restart
-        </button>
+        {isLive && (
+          <>
+            <button
+              type="button"
+              onClick={() => trigger('restart')}
+              style={{
+                background: 'rgba(255,255,255,0.12)',
+                color: '#FFFFFF',
+                border: 'none',
+                borderRadius: 6,
+                padding: '5px 8px',
+                fontSize: 12,
+                cursor: 'pointer',
+              }}
+            >
+              Restart
+            </button>
 
-        <button
-          type="button"
-          onClick={() => trigger('stop')}
-          style={{
-            background: '#dc2626',
-            color: '#fff',
-            border: 'none',
-            borderRadius: 6,
-            padding: '5px 12px',
-            fontWeight: 600,
-            fontSize: 12,
-            cursor: 'pointer',
-          }}
-        >
-          Stop
-        </button>
+            <button
+              type="button"
+              onClick={() => trigger('stop')}
+              style={{
+                background: '#C62828',
+                color: '#FFFFFF',
+                border: 'none',
+                borderRadius: 6,
+                padding: '5px 12px',
+                fontWeight: 600,
+                fontSize: 12,
+                cursor: 'pointer',
+              }}
+            >
+              Stop
+            </button>
+          </>
+        )}
 
         <button
           type="button"
           onClick={() => trigger('cancel')}
-          title="Discard recording"
+          aria-label={hud.phase === 'countdown' ? 'Cancel countdown' : 'Discard recording'}
+          title={hud.phase === 'countdown' ? 'Cancel countdown' : 'Discard recording'}
           style={{
-            background: 'transparent',
-            color: '#9ca3af',
+            background: hud.phase === 'countdown' ? 'rgba(255,255,255,0.14)' : 'transparent',
+            color: hud.phase === 'countdown' ? '#FFFFFF' : '#B8B8BE',
             border: 'none',
-            padding: '5px 6px',
+            borderRadius: 6,
+            padding: hud.phase === 'countdown' ? '5px 10px' : '5px 6px',
             fontSize: 12,
             cursor: 'pointer',
           }}
         >
-          ✕
+          {hud.phase === 'countdown' ? 'Cancel' : '✕'}
         </button>
       </div>
     </div>

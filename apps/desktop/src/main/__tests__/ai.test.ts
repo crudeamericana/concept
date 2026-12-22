@@ -114,6 +114,27 @@ describe('Local AI runner (whisper.cpp JSON parser, 16kHz WAV, RNNoise filter, e
     expect(transcript.words[2]?.endMs).toBe(1900);
   });
 
+  it('resets currentEndMs between words and prefers valid t_dtw timestamps', () => {
+    const raw = {
+      result: { language: 'en' },
+      transcription: [
+        {
+          offsets: { from: 0, to: 4000 },
+          tokens: [
+            // Token 1 has an abnormally large end offset; token 2 must NOT inherit it
+            { text: ' First', offsets: { from: 100, to: 3900 }, p: 1.5 },
+            { text: ' Second', offsets: { from: 500, to: 800 }, t_dtw: 62, p: 0.9 },
+          ],
+        },
+      ],
+    };
+    const transcript = parseWhisperCppJson(raw, 'whisper-base-en');
+    expect(transcript.words).toHaveLength(2);
+    expect(transcript.words[0]?.confidence).toBeLessThanOrEqual(1);
+    expect(transcript.words[1]?.startMs).toBe(620); // t_dtw=62 centiseconds => 620ms
+    expect(transcript.words[1]?.endMs).toBe(800); // NOT polluted by 3900 from previous word
+  });
+
   it('includes RNNoise arnndn filter with escaped path when audioCleanup is enabled', () => {
     const script = buildEdlFilterScript({
       keepSegments: [{ startMs: 0, endMs: 5000 }],

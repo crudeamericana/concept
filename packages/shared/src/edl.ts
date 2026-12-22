@@ -25,17 +25,24 @@ export type ProjectEdl = z.infer<typeof ProjectEdlSchema>;
 
 /**
  * Sorts and merges overlapping or adjacent time ranges.
+ * Filters non-finite values and clamps/rounds BEFORE verifying endMs > startMs
+ * so zero-length or negative ranges can never survive.
  */
 export function normalizeRanges(ranges: readonly TimeRange[], mergeGapMs = 0): TimeRange[] {
+  const safeGap = Number.isFinite(mergeGapMs) ? Math.max(0, mergeGapMs) : 0;
   const valid = ranges
+    .filter((r) => Number.isFinite(r.startMs) && Number.isFinite(r.endMs))
+    .map((r) => ({
+      startMs: Math.max(0, Math.round(r.startMs)),
+      endMs: Math.max(0, Math.round(r.endMs)),
+    }))
     .filter((r) => r.endMs > r.startMs)
-    .map((r) => ({ startMs: Math.max(0, Math.round(r.startMs)), endMs: Math.round(r.endMs) }))
     .sort((a, b) => a.startMs - b.startMs);
 
   const merged: TimeRange[] = [];
   for (const current of valid) {
     const prev = merged[merged.length - 1];
-    if (!prev || current.startMs > prev.endMs + mergeGapMs) {
+    if (!prev || current.startMs > prev.endMs + safeGap) {
       merged.push(current);
     } else {
       prev.endMs = Math.max(prev.endMs, current.endMs);
@@ -88,15 +95,17 @@ export function subtractExcludedIntervals(
  * Computes final exported duration in milliseconds given keepSegments and speed.
  */
 export function computeEditedDurationMs(edl: Pick<ProjectEdl, 'keepSegments' | 'speed'>): number {
+  const safeSpeed = Number.isFinite(edl.speed) && edl.speed > 0 ? edl.speed : 1;
   const rawKeptMs = normalizeRanges(edl.keepSegments).reduce(
     (sum, seg) => sum + (seg.endMs - seg.startMs),
     0
   );
-  return Math.round(rawKeptMs / edl.speed);
+  return Math.round(rawKeptMs / safeSpeed);
 }
 
 /**
  * Clamps all keepSegments to [trimStartMs, trimEndMs], preserving internal cuts.
+ * Never resurrects deleted cut regions if the trim window falls inside a gap.
  */
 export function trimEdlBounds(
   keepSegments: readonly TimeRange[],
@@ -104,19 +113,23 @@ export function trimEdlBounds(
   trimEndMs: number,
   minSegmentMs = 100
 ): TimeRange[] {
+  const normalized = normalizeRanges(keepSegments);
+  if (!Number.isFinite(trimStartMs) || !Number.isFinite(trimEndMs)) {
+    return normalized;
+  }
   const start = Math.max(0, Math.round(trimStartMs));
   const end = Math.round(trimEndMs);
-  if (end - start < minSegmentMs) return normalizeRanges(keepSegments);
+  if (end - start < minSegmentMs) return normalized;
 
   const clamped: TimeRange[] = [];
-  for (const seg of normalizeRanges(keepSegments)) {
+  for (const seg of normalized) {
     const s = Math.max(seg.startMs, start);
     const e = Math.min(seg.endMs, end);
     if (e - s >= minSegmentMs) {
       clamped.push({ startMs: s, endMs: e });
     }
   }
-  return clamped.length > 0 ? clamped : [{ startMs: start, endMs: end }];
+  return clamped.length > 0 ? clamped : normalized;
 }
 
 /**
@@ -128,6 +141,9 @@ export function splitSegmentAt(
   splitMs: number,
   minPieceMs = 150
 ): TimeRange[] {
+  if (!Number.isFinite(splitMs)) {
+    return keepSegments.map((s) => ({ ...s }));
+  }
   const target = Math.round(splitMs);
   const out: TimeRange[] = [];
 
@@ -163,6 +179,8 @@ export function findNextKeptTimeMs(
   currentMs: number
 ): number | 'end' | null {
   const ordered = [...keepSegments].sort((a, b) => a.startMs - b.startMs);
+  if (ordered.length === 0) return 'end';
+  if (!Number.isFinite(currentMs)) return ordered[0]!.startMs;
   for (const seg of ordered) {
     if (currentMs >= seg.startMs && currentMs < seg.endMs) {
       return null;

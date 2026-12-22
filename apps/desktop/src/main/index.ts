@@ -1,19 +1,23 @@
+import { createReadStream, existsSync } from 'node:fs';
+import { mkdir, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { app, clipboard, ipcMain, net, protocol, safeStorage, shell } from 'electron';
-import type {
-  AiModelDownloadProgress,
-  ByoConfigInput,
-  CameraBubbleState,
-  CaptureRegion,
-  DesktopSettings,
-  FinalizeRecordingInput,
-  HudAction,
-  ProjectEdl,
-  RecorderHudState,
-  ShareProgressEvent,
-  StorageTier,
-  UserAccountInfo,
+import { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { app, clipboard, ipcMain, protocol, safeStorage, shell } from 'electron';
+import {
+  ByoConfigInputSchema,
+  type AiModelDownloadProgress,
+  type ByoConfigInput,
+  type CameraBubbleState,
+  type CaptureRegion,
+  type DesktopSettings,
+  type FinalizeRecordingInput,
+  type HudAction,
+  type ProjectEdl,
+  type RecorderHudState,
+  type ShareProgressEvent,
+  type StorageTier,
+  type UserAccountInfo,
 } from '@yarn/shared';
 import { AiModelManager } from './aiModelManager.js';
 import {
@@ -60,13 +64,164 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
-function isPathInsideRoot(targetPath: string, rootDir: string): boolean {
-  const resolvedRoot = path.resolve(rootDir);
-  const resolvedTarget = path.resolve(targetPath);
-  return resolvedTarget === resolvedRoot || resolvedTarget.startsWith(`${resolvedRoot}${path.sep}`);
+const ALLOWED_MEDIA_MIME: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+};
+
+async function extractJsonError(res: Response): Promise<string> {
+  const raw = await res.text().catch(() => res.statusText);
+  try {
+    const parsed = JSON.parse(raw) as { error?: string; message?: string };
+    if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim();
+    if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
+  } catch {
+    // Plain text response
+  }
+  return raw.trim() || res.statusText;
+}
+
+async function resolveSafeMediaPath(rawPath: string, recordingsRoot: string): Promise<string | null> {
+  await mkdir(recordingsRoot, { recursive: true });
+  const realRoot = await realpath(recordingsRoot);
+  let realTarget: string;
+  try {
+    realTarget = await realpath(rawPath);
+  } catch {
+    return null;
+  }
+
+  const rel = path.relative(realRoot, realTarget);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    return null;
+  }
+  return realTarget;
+}
+
+function parseSingleByteRange(
+  rangeHeader: string,
+  totalSize: number
+): { start: number; end: number } | 'unsatisfiable' | null {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!match) return null;
+  const startRaw = match[1] ?? '';
+  const endRaw = match[2] ?? '';
+  if (!startRaw && !endRaw) return 'unsatisfiable';
+
+  let start: number;
+  let end: number;
+  if (!startRaw) {
+    const suffixLen = Number(endRaw);
+    if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) return 'unsatisfiable';
+    start = Math.max(0, totalSize - suffixLen);
+    end = totalSize - 1;
+  } else {
+    start = Number(startRaw);
+    end = endRaw ? Number(endRaw) : totalSize - 1;
+  }
+
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 0 ||
+    start >= totalSize ||
+    end < start
+  ) {
+    return 'unsatisfiable';
+  }
+  return { start, end: Math.min(end, totalSize - 1) };
+}
+
+async function handleYarnMediaRequest(request: Request, recordingsRoot: string): Promise<Response> {
+  try {
+    const method = request.method.toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      return new Response('Method Not Allowed', { status: 405 });
+    }
+
+    const parsed = new URL(request.url);
+    const rawPath = parsed.searchParams.get('path');
+    if (!rawPath) {
+      return new Response('Forbidden', { status: 403 });
+    }
+
+    const ext = path.extname(rawPath).toLowerCase();
+    const contentType = ALLOWED_MEDIA_MIME[ext];
+    if (!contentType) {
+      return new Response('Forbidden', { status: 403 });
+    }
+
+    const realTarget = await resolveSafeMediaPath(rawPath, recordingsRoot);
+    if (!realTarget) {
+      // Distinguish nonexistent file inside root (404) from traversal attempt (403)
+      const resolvedRoot = path.resolve(recordingsRoot);
+      const resolvedTarget = path.resolve(rawPath);
+      const rel = path.relative(resolvedRoot, resolvedTarget);
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !existsSync(resolvedTarget)) {
+        return new Response('Not Found', { status: 404 });
+      }
+      return new Response('Forbidden', { status: 403 });
+    }
+
+    const info = await stat(realTarget);
+    if (!info.isFile()) {
+      return new Response('Not Found', { status: 404 });
+    }
+
+    const baseHeaders: Record<string, string> = {
+      'content-type': contentType,
+      'accept-ranges': 'bytes',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    };
+
+    const rangeHeader = request.headers.get('range');
+    if (rangeHeader && info.size > 0) {
+      const range = parseSingleByteRange(rangeHeader, info.size);
+      if (range === 'unsatisfiable') {
+        return new Response('Range Not Satisfiable', {
+          status: 416,
+          headers: { ...baseHeaders, 'content-range': `bytes */${info.size}` },
+        });
+      }
+      if (range) {
+        const chunkLen = range.end - range.start + 1;
+        const headers = {
+          ...baseHeaders,
+          'content-range': `bytes ${range.start}-${range.end}/${info.size}`,
+          'content-length': String(chunkLen),
+        };
+        if (method === 'HEAD') {
+          return new Response(null, { status: 206, headers });
+        }
+        const stream = Readable.toWeb(
+          createReadStream(realTarget, { start: range.start, end: range.end })
+        ) as unknown as ReadableStream;
+        return new Response(stream, { status: 206, headers });
+      }
+    }
+
+    const headers = { ...baseHeaders, 'content-length': String(info.size) };
+    if (method === 'HEAD') {
+      return new Response(null, { status: 200, headers });
+    }
+    const stream = Readable.toWeb(createReadStream(realTarget)) as unknown as ReadableStream;
+    return new Response(stream, { status: 200, headers });
+  } catch {
+    return new Response('Bad Request', { status: 400 });
+  }
 }
 
 async function bootstrap(): Promise<void> {
+  const gotLock = app.requestSingleInstanceLock();
+  if (!gotLock) {
+    app.quit();
+    return;
+  }
+
   await app.whenReady();
 
   registerDisplayMediaHandler();
@@ -81,28 +236,23 @@ async function bootstrap(): Promise<void> {
   const recordingManager = new RecordingManager(recordingsRoot, libraryDb, resourcesRoot);
   const shareManager = new ShareManager(libraryDb, deviceAuth, resourcesRoot, fetch, aiModelManager);
 
-  // Serve local recordings & thumbnails strictly scoped inside recordingsRoot
-  protocol.handle('yarn-media', (request) => {
-    try {
-      const parsed = new URL(request.url);
-      const rawPath = parsed.searchParams.get('path');
-      if (!rawPath || !isPathInsideRoot(rawPath, recordingsRoot)) {
-        return new Response('Forbidden', { status: 403 });
-      }
-      return net.fetch(pathToFileURL(path.resolve(rawPath)).toString(), {
-        headers: request.headers,
-      });
-    } catch {
-      return new Response('Bad Request', { status: 400 });
-    }
-  });
+  // Serve local recordings & thumbnails strictly scoped inside recordingsRoot with HTTP 206 Range streaming
+  protocol.handle('yarn-media', (request) => handleYarnMediaRequest(request, recordingsRoot));
 
-  const devServerUrl = process.env.VITE_DEV_SERVER_URL ?? null;
+  const devServerUrl = !app.isPackaged ? (process.env.VITE_DEV_SERVER_URL ?? null) : null;
   const rendererDistHtml = path.join(__dirname, '../../dist/index.html');
   const preloadPath = resolvePreloadPath(__dirname);
 
   const windowManager = new DesktopWindowManager(preloadPath, devServerUrl, rendererDistHtml);
-  const mainWin = windowManager.createMainWindow();
+  windowManager.createMainWindow();
+
+  app.on('render-process-gone', () => {
+    recordingManager.clearActiveSessions();
+  });
+
+  app.on('second-instance', () => {
+    windowManager.createMainWindow();
+  });
 
   // Capture & region selector
   ipcMain.handle('capture:listSources', () => listCaptureSources());
@@ -177,9 +327,10 @@ async function bootstrap(): Promise<void> {
 
   // Local Library & Instant Sharing
   ipcMain.handle('library:list', (_evt, search?: string) => libraryDb.listRecordings(search));
-  ipcMain.handle('library:rename', (_evt, id: string, title: string) =>
-    libraryDb.renameRecording(id, title)
-  );
+  ipcMain.handle('library:rename', (_evt, id: string, title: string) => {
+    if (typeof title !== 'string') return libraryDb.getRecordingById(id);
+    return libraryDb.renameRecording(id, title.slice(0, 160));
+  });
   ipcMain.handle('library:delete', (_evt, id: string) => recordingManager.deleteRecording(id));
   ipcMain.handle('library:reveal', (_evt, id: string) => {
     const rec = libraryDb.getRecordingById(id);
@@ -228,10 +379,13 @@ async function bootstrap(): Promise<void> {
   // On-Device AI Pack (100% local open models)
   ipcMain.handle('ai:listModels', () => aiModelManager.listModels());
   ipcMain.handle('ai:probeRuntimes', () => probeAiRuntimes(resourcesRoot));
-  ipcMain.handle('ai:downloadModel', (_evt, modelId: string) =>
+  ipcMain.handle('ai:downloadModel', (evt, modelId: string) =>
     aiModelManager.downloadModel(modelId, (progress: AiModelDownloadProgress) => {
-      if (!mainWin.isDestroyed()) {
-        mainWin.webContents.send('ai:modelProgress', progress);
+      const win = windowManager.getMainWindow();
+      if (win) {
+        win.webContents.send('ai:modelProgress', progress);
+      } else if (!evt.sender.isDestroyed()) {
+        evt.sender.send('ai:modelProgress', progress);
       }
     })
   );
@@ -253,7 +407,7 @@ async function bootstrap(): Promise<void> {
     const installed = modelId
       ? libraryDb.getInstalledAiModel(modelId)
       : aiModelManager.getFirstInstalledByKind('stt');
-    if (!installed) {
+    if (!installed || installed.kind !== 'stt' || !existsSync(installed.localPath)) {
       throw new Error(
         'No local Whisper model installed. Open the AI Models tab to download Whisper Base (English) or Whisper Small.'
       );
@@ -282,13 +436,16 @@ async function bootstrap(): Promise<void> {
 
   ipcMain.handle(
     'share:recording',
-    async (_evt, recordingId: string, storageTier: StorageTier) => {
+    async (evt, recordingId: string, storageTier: StorageTier) => {
       const result = await shareManager.shareRecording(
         recordingId,
         storageTier,
         (progress: ShareProgressEvent) => {
-          if (!mainWin.isDestroyed()) {
-            mainWin.webContents.send('share:progress', progress);
+          const win = windowManager.getMainWindow();
+          if (win) {
+            win.webContents.send('share:progress', progress);
+          } else if (!evt.sender.isDestroyed()) {
+            evt.sender.send('share:progress', progress);
           }
           if (progress.stage === 'uploading_thumbnail' && progress.shareUrl) {
             // Instant clipboard copy as soon as the hash link is minted
@@ -309,9 +466,13 @@ async function bootstrap(): Promise<void> {
     clipboard.writeText(text);
   });
   ipcMain.handle('system:openExternal', async (_evt, url: string) => {
-    const parsed = new URL(url);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      await shell.openExternal(parsed.toString());
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        await shell.openExternal(parsed.toString());
+      }
+    } catch {
+      // Ignore malformed URLs safely
     }
   });
   ipcMain.handle('settings:get', () => deviceAuth.getSettings());
@@ -324,7 +485,24 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle('byo:save', (_evt, input: ByoConfigInput) => deviceAuth.saveByoCredentials(input));
   ipcMain.handle('byo:clear', () => deviceAuth.clearByoCredentials());
   ipcMain.handle('byo:test', async (_evt, input?: ByoConfigInput) => {
-    const config = input ?? (await deviceAuth.getByoCredentials());
+    let config: ByoConfigInput | null = null;
+    if (input) {
+      const parsed = ByoConfigInputSchema.safeParse(input);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          canWrite: false,
+          publicHeadOk: false,
+          range206Ok: false,
+          corsOk: false,
+          cleanedUp: false,
+          message: parsed.error.issues[0]?.message ?? 'Invalid BYO bucket configuration.',
+        };
+      }
+      config = parsed.data;
+    } else {
+      config = await deviceAuth.getByoCredentials();
+    }
     if (!config) {
       return {
         ok: false,
@@ -346,9 +524,10 @@ async function bootstrap(): Promise<void> {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ email }),
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
-      const msg = await res.text().catch(() => res.statusText);
+      const msg = await extractJsonError(res);
       throw new Error(`Magic link request failed (${res.status}): ${msg}`);
     }
     return (await res.json()) as { ok: boolean; devToken?: string };
@@ -360,9 +539,10 @@ async function bootstrap(): Promise<void> {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ token }),
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
-      const msg = await res.text().catch(() => res.statusText);
+      const msg = await extractJsonError(res);
       throw new Error(`Verification failed (${res.status}): ${msg}`);
     }
     const data = (await res.json()) as { sessionToken: string; user: UserAccountInfo };
@@ -379,6 +559,7 @@ async function bootstrap(): Promise<void> {
     try {
       const res = await fetch(`${apiBaseUrl}/api/v1/auth/me`, {
         headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) return null;
       return (await res.json()) as UserAccountInfo;
@@ -387,7 +568,21 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  ipcMain.handle('account:signOut', () => deviceAuth.clearSessionToken());
+  ipcMain.handle('account:signOut', async () => {
+    const [token, { apiBaseUrl }] = await Promise.all([
+      deviceAuth.getSessionToken(),
+      deviceAuth.getSettings(),
+    ]);
+    await deviceAuth.clearSessionToken();
+    if (token) {
+      // Best-effort server-side session revocation
+      await fetch(`${apiBaseUrl}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(5_000),
+      }).catch(() => undefined);
+    }
+  });
 
   ipcMain.handle('billing:checkout', async () => {
     const [token, { apiBaseUrl }] = await Promise.all([
@@ -398,9 +593,10 @@ async function bootstrap(): Promise<void> {
     const res = await fetch(`${apiBaseUrl}/api/v1/billing/checkout`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
-      const msg = await res.text().catch(() => res.statusText);
+      const msg = await extractJsonError(res);
       throw new Error(`Checkout failed (${res.status}): ${msg}`);
     }
     const data = (await res.json()) as { checkoutUrl: string };
@@ -420,9 +616,10 @@ async function bootstrap(): Promise<void> {
     const res = await fetch(`${apiBaseUrl}/api/v1/billing/portal`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
-      const msg = await res.text().catch(() => res.statusText);
+      const msg = await extractJsonError(res);
       throw new Error(`Billing portal failed (${res.status}): ${msg}`);
     }
     const data = (await res.json()) as { portalUrl: string };
@@ -447,7 +644,8 @@ async function bootstrap(): Promise<void> {
     windowManager.createMainWindow();
   });
 
-  app.on('before-quit', () => {
+  app.on('will-quit', () => {
+    aiModelManager.abortAllDownloads();
     libraryDb.close();
   });
 
@@ -458,4 +656,7 @@ async function bootstrap(): Promise<void> {
   });
 }
 
-void bootstrap();
+bootstrap().catch((err) => {
+  console.error('Fatal Yarn desktop bootstrap error:', err);
+  app.quit();
+});

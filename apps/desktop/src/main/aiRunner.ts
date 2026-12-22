@@ -12,17 +12,20 @@ import {
   type Transcript,
   type TranscriptWord,
 } from '@yarn/shared';
-import { probeFfmpeg, resolveFfmpegBinary } from './ffmpeg.js';
+import { probeFfmpeg, probeMediaInfo, resolveFfmpegBinary } from './ffmpeg.js';
 
 const execFileAsync = promisify(execFile);
 
-function resolveSidecarBinary(
+function resolveSidecarCandidates(
   envVarName: string,
   candidateNames: readonly string[],
   resourcesRoot?: string
-): string | null {
+): string[] {
+  const candidates: string[] = [];
   const override = process.env[envVarName]?.trim();
-  if (override && existsSync(override)) return override;
+  if (override && existsSync(override)) {
+    candidates.push(override);
+  }
 
   const suffix = process.platform === 'win32' ? '.exe' : '';
   if (resourcesRoot) {
@@ -33,11 +36,16 @@ function resolveSidecarBinary(
         `${process.platform}-${process.arch}`,
         `${name}${suffix}`
       );
-      if (existsSync(bundled)) return bundled;
+      if (existsSync(bundled)) {
+        candidates.push(bundled);
+      }
     }
   }
 
-  return `${candidateNames[0]}${suffix}`;
+  for (const name of candidateNames) {
+    candidates.push(`${name}${suffix}`);
+  }
+  return candidates;
 }
 
 async function checkBinaryExecutable(binaryPath: string | null): Promise<boolean> {
@@ -46,27 +54,45 @@ async function checkBinaryExecutable(binaryPath: string | null): Promise<boolean
     await execFileAsync(binaryPath, ['--help'], { timeout: 3000 });
     return true;
   } catch (err) {
-    // Some CLIs print help and exit with non-zero code; ENOENT means not installed
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    return code !== 'ENOENT';
+    // Only treat as executable when the process actually ran and exited with a numeric exit code
+    const execErr = err as (NodeJS.ErrnoException & { killed?: boolean; code?: string | number }) | undefined;
+    if (!execErr || execErr.killed) return false;
+    return typeof execErr.code === 'number';
   }
 }
 
-export async function probeAiRuntimes(resourcesRoot?: string): Promise<AiRuntimeStatus> {
-  const whisperPath = resolveSidecarBinary('YARN_WHISPER_PATH', ['whisper-cli', 'whisper'], resourcesRoot);
-  const llamaPath = resolveSidecarBinary('YARN_LLAMA_PATH', ['llama-cli', 'llama'], resourcesRoot);
+async function findExecutableCandidate(candidates: readonly string[]): Promise<string | null> {
+  for (const candidate of candidates) {
+    if (await checkBinaryExecutable(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
 
-  const [whisperOk, llamaOk, ffmpegCaps] = await Promise.all([
-    checkBinaryExecutable(whisperPath),
-    checkBinaryExecutable(llamaPath),
+export async function probeAiRuntimes(resourcesRoot?: string): Promise<AiRuntimeStatus> {
+  const whisperCandidates = resolveSidecarCandidates(
+    'YARN_WHISPER_PATH',
+    ['whisper-cli', 'whisper'],
+    resourcesRoot
+  );
+  const llamaCandidates = resolveSidecarCandidates(
+    'YARN_LLAMA_PATH',
+    ['llama-cli', 'llama'],
+    resourcesRoot
+  );
+
+  const [whisperPath, llamaPath, ffmpegCaps] = await Promise.all([
+    findExecutableCandidate(whisperCandidates),
+    findExecutableCandidate(llamaCandidates),
     probeFfmpeg(resourcesRoot),
   ]);
 
   return {
-    whisperCliAvailable: whisperOk,
-    whisperCliPath: whisperOk ? whisperPath : null,
-    llamaCliAvailable: llamaOk,
-    llamaCliPath: llamaOk ? llamaPath : null,
+    whisperCliAvailable: whisperPath !== null,
+    whisperCliPath: whisperPath,
+    llamaCliAvailable: llamaPath !== null,
+    llamaCliPath: llamaPath,
     ffmpegRnnoiseAvailable: ffmpegCaps.supportsRnnoise,
   };
 }
@@ -104,6 +130,7 @@ export async function extractAudio16kWav(
     let stderr = '';
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
+      if (stderr.length > 64 * 1024) stderr = stderr.slice(-64 * 1024);
     });
     child.on('error', reject);
     child.on('close', (code) => {
@@ -149,22 +176,32 @@ export function parseWhisperCppJson(raw: unknown, modelId: string): Transcript {
       let currentText = '';
       let currentStartMs = 0;
       let currentEndMs = 0;
+      let lastEndMs = seg.offsets?.from ?? 0;
       let confSum = 0;
       let confCount = 0;
 
       const flushWord = () => {
         const cleaned = currentText.trim();
-        if (!cleaned) return;
+        currentText = '';
+        if (!cleaned) {
+          currentEndMs = 0;
+          confSum = 0;
+          confCount = 0;
+          return;
+        }
         const startMs = Math.max(0, Math.round(currentStartMs));
         const endMs = Math.max(startMs + 20, Math.round(currentEndMs));
+        const avgConf = confCount > 0 ? Math.min(1, Math.max(0, confSum / confCount)) : undefined;
         words.push({
           id: `w${++wordCounter}`,
           text: cleaned,
           startMs,
           endMs,
-          confidence: confCount > 0 ? Number((confSum / confCount).toFixed(3)) : undefined,
+          confidence: avgConf !== undefined ? Number(avgConf.toFixed(3)) : undefined,
         });
-        currentText = '';
+        lastEndMs = endMs;
+        currentStartMs = 0;
+        currentEndMs = 0;
         confSum = 0;
         confCount = 0;
       };
@@ -174,10 +211,16 @@ export function parseWhisperCppJson(raw: unknown, modelId: string): Transcript {
         // Skip whisper special control tokens like [_BEG_], [_TT_120], [BLANK_AUDIO]
         if (!rawText || /^\[.*\]$/.test(rawText.trim())) continue;
 
+        // Prefer DTW word alignment (10ms frames) when present; whisper uses -1 when DTW is inactive
         const dtwMs =
-          typeof tok.t_dtw === 'number' && tok.t_dtw > 0 ? Math.round(tok.t_dtw * 10) : null;
-        const tokStart = tok.offsets?.from ?? dtwMs ?? seg.offsets?.from ?? currentEndMs;
-        const tokEnd = tok.offsets?.to ?? (dtwMs !== null ? dtwMs + 80 : seg.offsets?.to ?? tokStart + 80);
+          typeof tok.t_dtw === 'number' && Number.isFinite(tok.t_dtw) && tok.t_dtw >= 0
+            ? Math.round(tok.t_dtw * 10)
+            : null;
+        const tokStart = dtwMs ?? tok.offsets?.from ?? seg.offsets?.from ?? lastEndMs;
+        const tokEnd =
+          dtwMs !== null
+            ? Math.max(dtwMs + 60, tok.offsets?.to ?? dtwMs + 80)
+            : tok.offsets?.to ?? seg.offsets?.to ?? tokStart + 80;
 
         const startsNewWord = /^\s/.test(rawText) || currentText.length === 0;
         if (startsNewWord && currentText.length > 0) {
@@ -186,11 +229,13 @@ export function parseWhisperCppJson(raw: unknown, modelId: string): Transcript {
 
         if (currentText.length === 0) {
           currentStartMs = tokStart;
+          currentEndMs = tokEnd;
+        } else {
+          currentEndMs = Math.max(currentEndMs, tokEnd);
         }
         currentText += rawText;
-        currentEndMs = Math.max(currentEndMs, tokEnd);
         if (typeof tok.p === 'number' && Number.isFinite(tok.p)) {
-          confSum += tok.p;
+          confSum += Math.min(1, Math.max(0, tok.p));
           confCount += 1;
         }
       }
@@ -198,7 +243,7 @@ export function parseWhisperCppJson(raw: unknown, modelId: string): Transcript {
     } else if (seg.text?.trim()) {
       // Fallback if whisper output lacked per-token timings: distribute segment timestamps across words
       const rawWords = seg.text.trim().split(/\s+/).filter(Boolean);
-      const segStart = seg.offsets?.from ?? 0;
+      const segStart = Math.max(0, seg.offsets?.from ?? 0);
       const segEnd = Math.max(segStart + rawWords.length * 100, seg.offsets?.to ?? segStart + 1000);
       const step = (segEnd - segStart) / Math.max(1, rawWords.length);
       for (let i = 0; i < rawWords.length; i++) {
@@ -248,6 +293,11 @@ export async function transcribeWithWhisperCpp(params: {
   modelPath: string;
   resourcesRoot?: string;
 }): Promise<Transcript> {
+  const mediaInfo = await probeMediaInfo(params.mediaPath, params.resourcesRoot);
+  if (!mediaInfo.hasAudio) {
+    throw new Error('This recording has no audio track to transcribe.');
+  }
+
   const runtimes = await probeAiRuntimes(params.resourcesRoot);
   if (!runtimes.whisperCliAvailable || !runtimes.whisperCliPath) {
     throw new Error(
@@ -272,6 +322,10 @@ export async function transcribeWithWhisperCpp(params: {
       outPrefix,
       '--no-prints',
     ];
+    // Multilingual Whisper models need `-l auto` so non-English speech is auto-detected
+    if (!params.modelId.endsWith('.en')) {
+      args.push('-l', 'auto');
+    }
     if (catalogEntry?.whisperDtwPreset) {
       args.push('--dtw', catalogEntry.whisperDtwPreset);
     }
@@ -284,6 +338,34 @@ export async function transcribeWithWhisperCpp(params: {
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
+}
+
+async function runLlamaPrompt(binaryPath: string, args: string[], timeoutMs: number): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const child = spawn(binaryPath, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+    let stdout = '';
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(stdout);
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish(new Error('llama-cli timed out'));
+    }, timeoutMs);
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+      if (stdout.length > 16 * 1024) stdout = stdout.slice(0, 16 * 1024);
+    });
+    child.on('error', (err) => finish(err));
+    child.on('close', (code) => {
+      if (code === 0) finish();
+      else finish(new Error(`llama-cli exited with code ${code}`));
+    });
+  });
 }
 
 /**
@@ -307,7 +389,7 @@ export async function suggestAutoTitleLocal(params: {
           .map((w) => w.text)
           .join(' ');
         const prompt = `Write a concise 4-to-7 word video title for this screen recording transcript. Output only the title without quotes:\n\n${snippet}\n\nTitle:`;
-        const { stdout } = await execFileAsync(
+        const stdout = await runLlamaPrompt(
           runtimes.llamaCliPath,
           [
             '-m',
@@ -319,15 +401,16 @@ export async function suggestAutoTitleLocal(params: {
             '--temp',
             '0.2',
             '--no-display-prompt',
+            '-no-cnv',
           ],
-          { timeout: 25_000 }
+          25_000
         );
-        const candidate = stdout
-          .split(/\r?\n/)[0]
-          ?.replace(/^["'\s-]+|["'\s.]+$/g, '')
-          .trim();
-        if (candidate && candidate.length >= 4 && candidate.length <= 80) {
-          return { title: candidate, source: 'llm' };
+        const firstNonEmpty = stdout
+          .split(/\r?\n/)
+          .map((line) => line.replace(/^["'\s-]+|["'\s.]+$/g, '').trim())
+          .find((line) => line.length > 0);
+        if (firstNonEmpty && firstNonEmpty.length >= 4 && firstNonEmpty.length <= 80) {
+          return { title: firstNonEmpty, source: 'llm' };
         }
       } catch {
         // Fall through to deterministic extractive title

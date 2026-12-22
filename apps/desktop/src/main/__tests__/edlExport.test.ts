@@ -8,6 +8,7 @@ import type { ProjectEdl } from '@yarn/shared';
 import {
   buildAtempoChain,
   buildEdlFilterScript,
+  escapeFfmpegFilterPath,
   exportEdlToFaststartMp4,
   extractWaveformPeaks,
   readProjectEdl,
@@ -23,6 +24,14 @@ describe('EDL FFmpeg filtergraph compiler', () => {
     expect(buildAtempoChain(1.25)).toBe('atempo=1.25');
     expect(buildAtempoChain(0.75)).toBe('atempo=0.75');
     expect(buildAtempoChain(2)).toBe('atempo=2');
+    expect(buildAtempoChain(Number.NaN)).toBe('');
+    expect(buildAtempoChain(0)).toBe('');
+  });
+
+  it('escapes apostrophes and Windows paths safely for FFmpeg single-quoted filters', () => {
+    expect(escapeFfmpegFilterPath("C:\\Users\\O'Brien\\models\\bd.rnnn")).toBe(
+      "C\\:/Users/O'\\''Brien/models/bd.rnnn"
+    );
   });
 
   it('compiles multi-cut keepSegments with micro boundary fades and speed adjustment', () => {
@@ -45,7 +54,7 @@ describe('EDL FFmpeg filtergraph compiler', () => {
     expect(script).toContain('atempo=1.25');
   });
 
-  it('exports a trimmed, middle-cut, 1.25x faststart MP4 and extracts real waveform peaks', async () => {
+  it('exports a trimmed, middle-cut, 1.25x faststart MP4 with 48kHz audioCleanup and extracts real waveform peaks', async () => {
     const caps = await probeFfmpeg();
     if (!caps.available || !caps.binaryPath || !caps.preferredH264Encoder) {
       return;
@@ -80,11 +89,11 @@ describe('EDL FFmpeg filtergraph compiler', () => {
       ]);
 
       // Trim 0.5s from start, cut out middle [1.5s..2.5s], trim 0.5s from end => 2.0s kept
-      // At 1.25x speed => ~1.6s exported duration
+      // At 1.25x speed => ~1.6s exported duration, with audioCleanup (loudnorm -> aresample=48000)
       const edl: ProjectEdl = {
         version: 1,
         speed: 1.25,
-        audioCleanup: false,
+        audioCleanup: true,
         keepSegments: [
           { startMs: 500, endMs: 1500 },
           { startMs: 2500, endMs: 3500 },
@@ -105,8 +114,20 @@ describe('EDL FFmpeg filtergraph compiler', () => {
 
       expect(res.faststartVerified).toBe(true);
       expect(res.sizeBytes).toBeGreaterThan(1000);
+      expect(res.width).toBe(640);
+      expect(res.height).toBe(360);
       expect(res.durationMs).toBeGreaterThanOrEqual(1300);
       expect(res.durationMs).toBeLessThanOrEqual(1900);
+
+      // Verify loudnorm output was resampled back to 48000 Hz (not 96000 Hz)
+      let inspectStderr = '';
+      try {
+        await execFileAsync(caps.binaryPath, ['-hide_banner', '-i', outputPath]);
+      } catch (err) {
+        inspectStderr = (err as { stderr?: string }).stderr ?? '';
+      }
+      expect(inspectStderr).toContain('48000 Hz');
+      expect(inspectStderr).not.toContain('96000 Hz');
 
       // Extract waveform peaks from real sine wave audio
       const peaks = await extractWaveformPeaks(masterPath, 40);
@@ -117,3 +138,4 @@ describe('EDL FFmpeg filtergraph compiler', () => {
     }
   });
 });
+

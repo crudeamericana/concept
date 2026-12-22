@@ -73,8 +73,51 @@ describe('LibraryDatabase (node:sqlite)', () => {
       // Delete
       expect(db.deleteRecording('rec-2')?.id).toBe('rec-2');
       expect(db.listRecordings().map((r) => r.id)).toEqual(['rec-1']);
+
+      // Literal LIKE wildcard search (% and _ must not act as wildcards)
+      db.insertRecording({
+        id: 'rec-pct',
+        title: '100% pass_rate',
+        createdAt: 3000,
+        updatedAt: 3000,
+        durationMs: 10_000,
+        width: 1280,
+        height: 720,
+        fps: 30,
+        sizeBytes: 1_000,
+        localDir: '/tmp/rec-pct',
+        mediaPath: '/tmp/rec-pct/master.mp4',
+        thumbnailPath: null,
+      });
+      expect(db.listRecordings('100%').map((r) => r.id)).toEqual(['rec-pct']);
+      expect(db.listRecordings('pass_rate').map((r) => r.id)).toEqual(['rec-pct']);
+      expect(db.listRecordings('%').map((r) => r.id)).toEqual(['rec-pct']);
     } finally {
       db.close();
+      // Idempotent double close must not throw
+      expect(() => db.close()).not.toThrow();
+    }
+  });
+
+  it('excludes live active sessions from listRecoverableSessions until process restart', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'yarn-active-sess-'));
+    const db = new LibraryDatabase(path.join(tmpRoot, 'library.sqlite'));
+    const recordingsRoot = path.join(tmpRoot, 'recordings');
+    const liveManager = new RecordingManager(recordingsRoot, db);
+
+    try {
+      await liveManager.appendSegmentChunk('live-session-1', 0, new Uint8Array([1, 2, 3, 4]));
+      // Live in-flight session must NOT be surfaced as crashed
+      expect(await liveManager.listRecoverableSessions()).toHaveLength(0);
+
+      // A fresh manager instance (simulating restart after crash) DOES see it as recoverable
+      const restartedManager = new RecordingManager(recordingsRoot, db);
+      const recoveredList = await restartedManager.listRecoverableSessions();
+      expect(recoveredList).toHaveLength(1);
+      expect(recoveredList[0]?.sessionId).toBe('live-session-1');
+    } finally {
+      db.close();
+      await rm(tmpRoot, { recursive: true, force: true });
     }
   });
 });

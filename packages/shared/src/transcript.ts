@@ -2,21 +2,25 @@ import { z } from 'zod';
 import { DEFAULT_FILLER_WORDS, DEFAULT_LONG_PAUSE_MS } from './constants.js';
 import { normalizeRanges, type ProjectEdl, type TimeRange } from './edl.js';
 
-export const TranscriptWordSchema = z.object({
-  id: z.string().min(1),
-  text: z.string().min(1),
-  startMs: z.number().int().nonnegative(),
-  endMs: z.number().int().nonnegative(),
-  confidence: z.number().min(0).max(1).optional(),
-});
+export const TranscriptWordSchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    text: z.string().min(1).max(256),
+    startMs: z.number().int().nonnegative(),
+    endMs: z.number().int().nonnegative(),
+    confidence: z.number().min(0).max(1).optional(),
+  })
+  .refine((w) => w.endMs >= w.startMs, {
+    message: 'word endMs must be >= startMs',
+  });
 
 export type TranscriptWord = z.infer<typeof TranscriptWordSchema>;
 
 export const TranscriptSchema = z.object({
   version: z.literal(1),
-  language: z.string().min(2).default('en'),
-  modelId: z.string().min(1),
-  words: z.array(TranscriptWordSchema),
+  language: z.string().min(2).max(16).default('en'),
+  modelId: z.string().min(1).max(128),
+  words: z.array(TranscriptWordSchema).max(200_000),
 });
 
 export type Transcript = z.infer<typeof TranscriptSchema>;
@@ -29,7 +33,7 @@ export interface DetectedCleanupIntervals {
 function normalizeToken(text: string): string {
   return text
     .toLowerCase()
-    .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '')
+    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')
     .trim();
 }
 
@@ -60,27 +64,32 @@ export function detectFillerAndPauseIntervals(
 
     const clean = normalizeToken(word.text);
     const next = words[i + 1];
+    let pauseOriginWord: TranscriptWord = word;
+    let pauseNextWord: TranscriptWord | undefined = next;
 
-    // Check 2-word filler phrases like "you know"
-    if (next) {
-      const bigram = `${clean} ${normalizeToken(next.text)}`;
-      if (fillerSet.has(bigram) && next.endMs > word.startMs) {
-        fillerIntervals.push({ startMs: word.startMs, endMs: next.endMs });
-        i += 1;
-        continue;
-      }
-    }
-
-    if (clean.length > 0 && fillerSet.has(clean) && word.endMs > word.startMs) {
+    // Check 2-word filler phrases like "you know" (only within same clause and <= 500ms gap)
+    const hasTerminalPunctuation = /[.!?]$/.test(word.text.trim());
+    if (
+      next &&
+      !hasTerminalPunctuation &&
+      next.startMs - word.endMs <= 500 &&
+      fillerSet.has(`${clean} ${normalizeToken(next.text)}`) &&
+      next.endMs > word.startMs
+    ) {
+      fillerIntervals.push({ startMs: word.startMs, endMs: next.endMs });
+      pauseOriginWord = next;
+      pauseNextWord = words[i + 2];
+      i += 1;
+    } else if (clean.length > 0 && fillerSet.has(clean) && word.endMs > word.startMs) {
       fillerIntervals.push({ startMs: word.startMs, endMs: word.endMs });
     }
 
-    // Check gap to next word for long pauses
-    if (next) {
-      const gapMs = next.startMs - word.endMs;
+    // Check gap to following word for long pauses (including after bigram fillers)
+    if (pauseNextWord) {
+      const gapMs = pauseNextWord.startMs - pauseOriginWord.endMs;
       if (gapMs >= longPauseMs) {
-        const cutStart = word.endMs + retainedPausePaddingMs;
-        const cutEnd = next.startMs - retainedPausePaddingMs;
+        const cutStart = pauseOriginWord.endMs + retainedPausePaddingMs;
+        const cutEnd = pauseNextWord.startMs - retainedPausePaddingMs;
         if (cutEnd > cutStart) {
           pauseIntervals.push({ startMs: cutStart, endMs: cutEnd });
         }
@@ -125,7 +134,7 @@ export function generateExtractiveTitle(transcript: Pick<Transcript, 'words'>): 
     const token = rawTokens[i]!;
     const norm = normalizeToken(token);
     const next = rawTokens[i + 1];
-    if (next && fillerSet.has(`${norm} ${normalizeToken(next)}`)) {
+    if (next && !/[.!?]$/.test(token) && fillerSet.has(`${norm} ${normalizeToken(next)}`)) {
       i += 1;
       continue;
     }
@@ -158,6 +167,7 @@ export function remapTranscriptToEditedTimeline(
   transcript: Transcript,
   edl: Pick<ProjectEdl, 'keepSegments' | 'speed'>
 ): Transcript {
+  const safeSpeed = Number.isFinite(edl.speed) && edl.speed > 0 ? edl.speed : 1;
   const segments = normalizeRanges(edl.keepSegments);
   const remappedWords: TranscriptWord[] = [];
 
@@ -169,20 +179,29 @@ export function remapTranscriptToEditedTimeline(
   });
 
   for (const word of transcript.words) {
-    const midMs = (word.startMs + word.endMs) / 2;
+    const wStart = Math.min(word.startMs, word.endMs);
+    const wEnd = Math.max(word.startMs, word.endMs);
+    const midMs = (wStart + wEnd) / 2;
     const match = segmentOffsets.find(
       ({ seg }) => midMs >= seg.startMs && midMs <= seg.endMs
     );
     if (!match) continue;
 
-    const clampedStart = Math.max(match.seg.startMs, word.startMs);
-    const clampedEnd = Math.min(match.seg.endMs, Math.max(clampedStart + 10, word.endMs));
-    const editedStartMs = Math.round(
-      (match.rawOffsetMs + (clampedStart - match.seg.startMs)) / edl.speed
+    const segEndEditedMs = Math.round(
+      (match.rawOffsetMs + (match.seg.endMs - match.seg.startMs)) / safeSpeed
     );
-    const editedEndMs = Math.max(
-      editedStartMs + 20,
-      Math.round((match.rawOffsetMs + (clampedEnd - match.seg.startMs)) / edl.speed)
+    const clampedStart = Math.min(match.seg.endMs, Math.max(match.seg.startMs, wStart));
+    const clampedEnd = Math.min(match.seg.endMs, Math.max(clampedStart, wEnd));
+    const editedStartMs = Math.min(
+      segEndEditedMs,
+      Math.round((match.rawOffsetMs + (clampedStart - match.seg.startMs)) / safeSpeed)
+    );
+    const rawEditedEndMs = Math.round(
+      (match.rawOffsetMs + (clampedEnd - match.seg.startMs)) / safeSpeed
+    );
+    const editedEndMs = Math.min(
+      segEndEditedMs,
+      Math.max(editedStartMs, rawEditedEndMs)
     );
 
     remappedWords.push({

@@ -33,15 +33,22 @@ function createMockEnv(overrides?: Partial<WorkerEnv>): {
       async head(key: string) {
         const found = store.get(key);
         if (!found) return null;
-        return { key, size: found.bytes.byteLength };
-      },
-      async get(key: string) {
-        const found = store.get(key);
-        if (!found) return null;
         return {
           key,
           size: found.bytes.byteLength,
-          body: found.bytes,
+          httpMetadata: { contentType: found.contentType },
+        };
+      },
+      async get(key: string, options?: { range?: { offset: number; length: number } }) {
+        const found = store.get(key);
+        if (!found) return null;
+        const slice = options?.range
+          ? found.bytes.subarray(options.range.offset, options.range.offset + options.range.length)
+          : found.bytes;
+        return {
+          key,
+          size: found.bytes.byteLength,
+          body: slice,
           httpMetadata: { contentType: found.contentType },
         };
       },
@@ -133,21 +140,23 @@ function createMockEnv(overrides?: Partial<WorkerEnv>): {
             if (existing) existing.status = 'deleted';
           } else if (sql.includes("status = 'uploading'")) {
             // Link-preserving restore UPDATE
-            const id = String(args[11]);
+            const id = String(args[args.length - 1]);
             const existing = videos.get(id);
             if (existing) {
-              existing.title = String(args[0]);
-              existing.duration_ms = Number(args[1]);
-              existing.width = Number(args[2]);
-              existing.height = Number(args[3]);
-              existing.size_bytes = Number(args[4]);
-              existing.storage_tier = args[5] as 'free' | 'paid';
-              existing.media_url = String(args[6]);
-              existing.thumbnail_url = (args[7] as string | null) ?? null;
-              existing.r2_object_key = (args[8] as string | null) ?? null;
-              existing.transcript_url = (args[9] as string | null) ?? null;
+              existing.owner_user_id = (args[0] as string | null) ?? null;
+              existing.title = String(args[1]);
+              existing.duration_ms = Number(args[2]);
+              existing.width = Number(args[3]);
+              existing.height = Number(args[4]);
+              existing.size_bytes = Number(args[5]);
+              existing.storage_tier = args[6] as 'free' | 'paid';
+              existing.media_url = String(args[7]);
+              existing.thumbnail_url = (args[8] as string | null) ?? null;
+              existing.r2_object_key = (args[9] as string | null) ?? null;
+              existing.transcript_url = (args[10] as string | null) ?? null;
               existing.status = 'uploading';
-              existing.expires_at = (args[10] as number | null) ?? null;
+              existing.expires_at = (args[11] as number | null) ?? null;
+              existing.created_at = Number(args[12]);
             }
           } else if (sql.startsWith('INSERT INTO comments')) {
             comments.push({
@@ -161,9 +170,16 @@ function createMockEnv(overrides?: Partial<WorkerEnv>): {
             });
           } else if (sql.startsWith('DELETE FROM comments')) {
             const cid = String(args[0]);
-            const vid = String(args[1]);
-            const idx = comments.findIndex((c) => c.id === cid && c.video_id === vid);
-            if (idx !== -1) comments.splice(idx, 1);
+            const vid = String(args[args.length - 1]);
+            let removed = 0;
+            for (let i = comments.length - 1; i >= 0; i--) {
+              const c = comments[i]!;
+              if (c.video_id === vid && (c.id === cid || c.parent_id === cid)) {
+                comments.splice(i, 1);
+                removed++;
+              }
+            }
+            return { success: true, meta: { changes: removed } };
           } else if (sql.startsWith('INSERT INTO reactions')) {
             reactions.push({
               id: String(args[0]),
@@ -180,7 +196,7 @@ function createMockEnv(overrides?: Partial<WorkerEnv>): {
               reason: String(args[2]),
             });
           }
-          return { success: true };
+          return { success: true, meta: { changes: 1 } };
         },
       };
       return stmt;
@@ -463,4 +479,128 @@ describe('yarn-api Phase 2 routes', () => {
     expect(payload.comments).toHaveLength(0);
     expect(payload.reactions[0]?.emoji).toBe('🔥');
   });
+
+  it('enforces upload token objectKey binding, uploading state, size limits, and HTTP 206/416/HEAD media Range requests', async () => {
+    const app = createApp();
+    const { env } = createMockEnv();
+
+    // Init two videos to test cross-key token reuse
+    const initA = (await (
+      await app.request(
+        'http://api.test/api/v1/videos/init',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-device-hash': VALID_DEVICE_HASH },
+          body: JSON.stringify({
+            title: 'Video A',
+            durationMs: 10_000,
+            width: 1280,
+            height: 720,
+            sizeBytes: 1024,
+            storageTier: 'free',
+          }),
+        },
+        env
+      )
+    ).json()) as InitVideoResponse;
+
+    const initB = (await (
+      await app.request(
+        'http://api.test/api/v1/videos/init',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-device-hash': VALID_DEVICE_HASH },
+          body: JSON.stringify({
+            title: 'Video B',
+            durationMs: 10_000,
+            width: 1280,
+            height: 720,
+            sizeBytes: 1024,
+            storageTier: 'free',
+          }),
+        },
+        env
+      )
+    ).json()) as InitVideoResponse;
+
+    // Cross-video token reuse must fail with 401
+    const stolenPut = await app.request(
+      initB.uploadTargets.video.url,
+      {
+        method: 'PUT',
+        headers: initA.uploadTargets.video.headers,
+        body: new Uint8Array(64).fill(1),
+      },
+      env
+    );
+    expect(stolenPut.status).toBe(401);
+
+    // Oversized thumbnail (>5 MB) must fail with 413
+    const hugeThumb = await app.request(
+      initA.uploadTargets.thumbnail.url,
+      {
+        method: 'PUT',
+        headers: initA.uploadTargets.thumbnail.headers,
+        body: new Uint8Array(6 * 1024 * 1024),
+      },
+      env
+    );
+    expect(hugeThumb.status).toBe(413);
+
+    // Upload valid payload for Video A and complete it
+    const mediaBytes = new Uint8Array(100);
+    for (let i = 0; i < 100; i++) mediaBytes[i] = i;
+    const validPut = await app.request(
+      initA.uploadTargets.video.url,
+      {
+        method: 'PUT',
+        headers: initA.uploadTargets.video.headers,
+        body: mediaBytes,
+      },
+      env
+    );
+    expect(validPut.status).toBe(200);
+
+    const completeA = await app.request(
+      `http://api.test/api/v1/videos/${initA.id}/complete`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-device-hash': VALID_DEVICE_HASH },
+        body: JSON.stringify({ hasThumbnail: false, hasTranscript: false }),
+      },
+      env
+    );
+    expect(completeA.status).toBe(200);
+
+    // Overwriting an already-active video with the old upload token must fail with 409
+    const latePut = await app.request(
+      initA.uploadTargets.video.url,
+      {
+        method: 'PUT',
+        headers: initA.uploadTargets.video.headers,
+        body: new Uint8Array(32).fill(9),
+      },
+      env
+    );
+    expect(latePut.status).toBe(409);
+
+    // Media proxy HEAD, 206 Partial Content, and 416 Range Not Satisfiable
+    const mediaUrl = `http://api.test/api/v1/media/free/${initA.objectKey}`;
+    const headRes = await app.request(mediaUrl, { method: 'HEAD' }, env);
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get('Accept-Ranges')).toBe('bytes');
+    expect(headRes.headers.get('Content-Length')).toBe('100');
+
+    const rangeRes = await app.request(mediaUrl, { headers: { Range: 'bytes=10-19' } }, env);
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get('Content-Range')).toBe('bytes 10-19/100');
+    expect(rangeRes.headers.get('Content-Length')).toBe('10');
+    const slice = new Uint8Array(await rangeRes.arrayBuffer());
+    expect(Array.from(slice)).toEqual([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+
+    const badRangeRes = await app.request(mediaUrl, { headers: { Range: 'bytes=500-600' } }, env);
+    expect(badRangeRes.status).toBe(416);
+    expect(badRangeRes.headers.get('Content-Range')).toBe('bytes */100');
+  });
 });
+

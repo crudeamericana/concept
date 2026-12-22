@@ -40,12 +40,16 @@ export async function verifyStripeWebhookSignature(
   let timestamp: number | null = null;
   const v1Sigs: string[] = [];
 
-  for (const part of signatureHeader.split(',')) {
-    const [k, v] = part.trim().split('=');
-    if (k === 't' && v) {
+  for (const rawPart of signatureHeader.split(',')) {
+    const part = rawPart.trim();
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const k = part.slice(0, eqIdx).trim();
+    const v = part.slice(eqIdx + 1).trim();
+    if (k === 't' && /^\d+$/.test(v)) {
       const parsed = Number(v);
-      if (Number.isFinite(parsed)) timestamp = parsed;
-    } else if (k === 'v1' && v) {
+      if (Number.isSafeInteger(parsed)) timestamp = parsed;
+    } else if (k === 'v1' && v.length > 0) {
       v1Sigs.push(v);
     }
   }
@@ -96,6 +100,7 @@ export async function createStripeCheckoutSession(params: {
       'content-type': 'application/x-www-form-urlencoded',
     },
     body: form.toString(),
+    signal: AbortSignal.timeout(10_000),
   });
 
   if (!res.ok) {
@@ -124,6 +129,7 @@ export async function createStripePortalSession(params: {
       'content-type': 'application/x-www-form-urlencoded',
     },
     body: form.toString(),
+    signal: AbortSignal.timeout(10_000),
   });
 
   if (!res.ok) {

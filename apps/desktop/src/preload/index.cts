@@ -14,9 +14,15 @@ import type {
   StorageTier,
 } from '@yarn/shared';
 
+const versionArg = process.argv.find((arg) => arg.startsWith('--yarn-version='));
+const appVersion =
+  (versionArg ? versionArg.slice('--yarn-version='.length) : '') ||
+  process.env.npm_package_version ||
+  '0.1.0';
+
 const desktopApi: DesktopApi = {
   platform: process.platform,
-  appVersion: process.env.npm_package_version ?? '0.1.0',
+  appVersion,
   listCaptureSources: () => ipcRenderer.invoke('capture:listSources'),
   selectCaptureSource: (sourceId: string, includeSystemAudio: boolean) =>
     ipcRenderer.invoke('capture:selectSource', sourceId, includeSystemAudio),

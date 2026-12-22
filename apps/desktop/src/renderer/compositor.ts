@@ -11,6 +11,26 @@ export interface CompositorHandle {
   stop: () => void;
 }
 
+async function waitForVideoDimensions(video: HTMLVideoElement): Promise<void> {
+  if (video.readyState >= 1 && video.videoWidth > 0 && video.videoHeight > 0) {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      video.removeEventListener('loadedmetadata', finish);
+      video.removeEventListener('loadeddata', finish);
+      resolve();
+    };
+    const timer = window.setTimeout(finish, 2000);
+    video.addEventListener('loadedmetadata', finish, { once: true });
+    video.addEventListener('loadeddata', finish, { once: true });
+  });
+}
+
 /**
  * Unified screen + optional custom region crop + circular camera bubble compositor
  * with real-time mic gain/mute control and VU level metering.
@@ -30,14 +50,18 @@ export async function createScreenAndBubbleCompositor(params: {
   const screenVideo = document.createElement('video');
   screenVideo.srcObject = params.screenStream;
   screenVideo.muted = true;
+  screenVideo.playsInline = true;
   await screenVideo.play();
+  await waitForVideoDimensions(screenVideo);
 
   let cameraVideo: HTMLVideoElement | null = null;
   if (params.cameraStream) {
     cameraVideo = document.createElement('video');
     cameraVideo.srcObject = params.cameraStream;
     cameraVideo.muted = true;
+    cameraVideo.playsInline = true;
     await cameraVideo.play();
+    await waitForVideoDimensions(cameraVideo);
   }
 
   const rawW = screenVideo.videoWidth || 1280;
@@ -71,19 +95,26 @@ export async function createScreenAndBubbleCompositor(params: {
     ctx.drawImage(screenVideo, cropX, cropY, width, height, 0, 0, width, height);
 
     if (cameraVideo && bubble.visible && cameraVideo.readyState >= 2) {
-      const diameter = Math.round(height * bubble.normSize);
+      // Scale bubble against full display height (matching floating bubble window size)
+      const diameter = Math.min(Math.min(width, height) - 16, Math.max(64, Math.round(rawH * bubble.normSize)));
       const radius = diameter / 2;
 
-      // Map display-normalized bubble coords into cropped region if region is active
-      const relX = params.region
-        ? (bubble.normX - params.region.x) / Math.max(0.01, params.region.width)
-        : bubble.normX;
-      const relY = params.region
-        ? (bubble.normY - params.region.y) / Math.max(0.01, params.region.height)
-        : bubble.normY;
+      const absX = rawW * bubble.normX;
+      const absY = rawH * bubble.normY;
+      let cx: number;
+      let cy: number;
 
-      const cx = Math.min(width - radius - 8, Math.max(radius + 8, Math.round(width * relX)));
-      const cy = Math.min(height - radius - 8, Math.max(radius + 8, Math.round(height * relY)));
+      if (params.region) {
+        cx = Math.round(absX - cropX);
+        cy = Math.round(absY - cropY);
+        // Skip drawing bubble if user dragged it completely outside the captured region
+        if (cx + radius < 0 || cx - radius > width || cy + radius < 0 || cy - radius > height) {
+          return;
+        }
+      } else {
+        cx = Math.min(width - radius - 8, Math.max(radius + 8, Math.round(absX)));
+        cy = Math.min(height - radius - 8, Math.max(radius + 8, Math.round(absY)));
+      }
 
       ctx.save();
       ctx.beginPath();
@@ -141,6 +172,9 @@ export async function createScreenAndBubbleCompositor(params: {
 
   if (sysAudioTracks.length > 0 || micAudioTracks.length > 0) {
     audioCtx = new AudioContext();
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume().catch(() => undefined);
+    }
     const dest = audioCtx.createMediaStreamDestination();
 
     for (const track of sysAudioTracks) {
@@ -198,7 +232,11 @@ export async function createScreenAndBubbleCompositor(params: {
       running = false;
       window.clearInterval(intervalId);
       screenVideo.pause();
-      cameraVideo?.pause();
+      screenVideo.srcObject = null;
+      if (cameraVideo) {
+        cameraVideo.pause();
+        cameraVideo.srcObject = null;
+      }
       if (audioCtx) {
         void audioCtx.close();
       }

@@ -5,24 +5,57 @@ type FetchLike = typeof fetch;
 const DEFAULT_RELEASE_REPO =
   process.env.YARN_RELEASE_REPO?.trim() || 'crudeamericana/concept';
 
-function parseSemver(version: string): [number, number, number] {
-  const clean = version.trim().replace(/^v/i, '').split('-')[0] ?? '0.0.0';
-  const [major = 0, minor = 0, patch = 0] = clean.split('.').map((n) => {
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+}
+
+function parseSemver(version: string): ParsedSemver {
+  const withoutBuild = version.trim().replace(/^v/i, '').split('+')[0] ?? '0.0.0';
+  const dashIdx = withoutBuild.indexOf('-');
+  const core = dashIdx === -1 ? withoutBuild : withoutBuild.slice(0, dashIdx);
+  const preStr = dashIdx === -1 ? '' : withoutBuild.slice(dashIdx + 1);
+  const [major = 0, minor = 0, patch = 0] = core.split('.').map((n) => {
     const parsed = Number(n);
     return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0;
   });
-  return [major, minor, patch];
+  const prerelease = preStr ? preStr.split('.').filter(Boolean) : [];
+  return { major, minor, patch, prerelease };
 }
 
 /**
- * Returns >0 if `a > b`, 0 if equal, <0 if `a < b`.
+ * Returns >0 if `a > b`, 0 if equal, <0 if `a < b` (SemVer 2.0.0 including prerelease precedence).
  */
 export function compareSemver(a: string, b: string): number {
-  const [aMaj, aMin, aPat] = parseSemver(a);
-  const [bMaj, bMin, bPat] = parseSemver(b);
-  if (aMaj !== bMaj) return aMaj - bMaj;
-  if (aMin !== bMin) return aMin - bMin;
-  return aPat - bPat;
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (pa.major !== pb.major) return pa.major - pb.major;
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
+
+  // Release without prerelease takes precedence over prerelease (1.0.0 > 1.0.0-beta.1)
+  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
+  if (pa.prerelease.length === 0) return 1;
+  if (pb.prerelease.length === 0) return -1;
+
+  const len = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < len; i++) {
+    const idA = pa.prerelease[i];
+    const idB = pb.prerelease[i];
+    if (idA === undefined) return -1;
+    if (idB === undefined) return 1;
+    if (idA === idB) continue;
+
+    const numA = /^\d+$/.test(idA);
+    const numB = /^\d+$/.test(idB);
+    if (numA && numB) return Number(idA) - Number(idB);
+    if (numA) return -1;
+    if (numB) return 1;
+    return idA < idB ? -1 : 1;
+  }
+  return 0;
 }
 
 interface GitHubLatestRelease {
@@ -48,9 +81,11 @@ export async function checkForAppUpdate(
         Accept: 'application/vnd.github+json',
         'User-Agent': `YarnDesktop/${currentVersion}`,
       },
+      signal: AbortSignal.timeout(10_000),
     });
 
     if (res.status === 404) {
+      await res.body?.cancel().catch(() => undefined);
       return {
         currentVersion,
         latestVersion: currentVersion,
@@ -61,6 +96,7 @@ export async function checkForAppUpdate(
     }
 
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
       return {
         currentVersion,
         latestVersion: null,

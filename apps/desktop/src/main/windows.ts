@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { BrowserWindow, screen } from 'electron';
+import { app, BrowserWindow, screen } from 'electron';
 import type {
   CameraBubbleState,
   CaptureRegion,
@@ -39,13 +39,38 @@ export class DesktopWindowManager {
   };
   private bubbleState: CameraBubbleState = { ...DEFAULT_BUBBLE_STATE };
   private hudState: RecorderHudState = { ...DEFAULT_HUD_STATE };
-  private pendingRegionResolve: ((region: CaptureRegion | null) => void) | null = null;
+  private hudVisible = false;
+  private pendingRegionFinish: ((region: CaptureRegion | null) => void) | null = null;
 
   constructor(
     private readonly preloadPath: string,
     private readonly rendererEntryUrl: string | null,
     private readonly rendererDistHtml: string
   ) {}
+
+  private baseWebPreferences(backgroundThrottling = true): Electron.WebPreferences {
+    return {
+      preload: this.preloadPath,
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      backgroundThrottling,
+      additionalArguments: [`--yarn-version=${app.getVersion()}`],
+    };
+  }
+
+  private hardenNavigation(win: BrowserWindow): void {
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-navigate', (event, targetUrl) => {
+      if (this.rendererEntryUrl && targetUrl.startsWith(this.rendererEntryUrl)) {
+        return;
+      }
+      if (!this.rendererEntryUrl && targetUrl.startsWith('file://')) {
+        return;
+      }
+      event.preventDefault();
+    });
+  }
 
   private loadView(win: BrowserWindow, hashRoute: string): void {
     if (this.rendererEntryUrl) {
@@ -55,8 +80,15 @@ export class DesktopWindowManager {
     }
   }
 
+  getMainWindow(): BrowserWindow | null {
+    return this.windows.main && !this.windows.main.isDestroyed() ? this.windows.main : null;
+  }
+
   createMainWindow(): BrowserWindow {
     if (this.windows.main && !this.windows.main.isDestroyed()) {
+      if (this.windows.main.isMinimized()) {
+        this.windows.main.restore();
+      }
       this.windows.main.focus();
       return this.windows.main;
     }
@@ -67,17 +99,16 @@ export class DesktopWindowManager {
       minWidth: 880,
       minHeight: 620,
       title: 'Yarn',
-      webPreferences: {
-        preload: this.preloadPath,
-        contextIsolation: true,
-        sandbox: true,
-        nodeIntegration: false,
-      },
+      // Prevent Chromium from throttling canvas compositor & timers when user minimizes Yarn while recording
+      webPreferences: this.baseWebPreferences(false),
     });
 
+    this.hardenNavigation(win);
     this.loadView(win, 'main');
     win.on('closed', () => {
-      this.windows.main = null;
+      if (this.windows.main === win) {
+        this.windows.main = null;
+      }
       this.destroyOverlayWindows();
     });
 
@@ -94,8 +125,9 @@ export class DesktopWindowManager {
       return this.windows.bubble;
     }
 
-    const primary = screen.getPrimaryDisplay().workArea;
-    const pxSize = Math.round(primary.height * this.bubbleState.normSize);
+    // Use full display bounds consistently with the 'move' handler so normalized coordinates match
+    const primary = screen.getPrimaryDisplay().bounds;
+    const pxSize = Math.max(96, Math.round(primary.height * this.bubbleState.normSize));
     const x = Math.round(primary.x + primary.width * this.bubbleState.normX - pxSize / 2);
     const y = Math.round(primary.y + primary.height * this.bubbleState.normY - pxSize / 2);
 
@@ -110,20 +142,22 @@ export class DesktopWindowManager {
       resizable: false,
       hasShadow: false,
       skipTaskbar: true,
-      show: this.bubbleState.visible,
-      webPreferences: {
-        preload: this.preloadPath,
-        contextIsolation: true,
-        sandbox: true,
-        nodeIntegration: false,
-      },
+      show: false,
+      webPreferences: this.baseWebPreferences(false),
     });
 
+    this.hardenNavigation(win);
     win.setContentProtection(true);
     win.setAlwaysOnTop(true, 'floating');
     if (process.platform === 'darwin') {
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     }
+
+    win.once('ready-to-show', () => {
+      if (!win.isDestroyed() && this.windows.bubble === win && this.bubbleState.visible) {
+        win.showInactive();
+      }
+    });
 
     win.on('move', () => {
       if (win.isDestroyed()) return;
@@ -141,7 +175,9 @@ export class DesktopWindowManager {
     });
 
     win.on('closed', () => {
-      this.windows.bubble = null;
+      if (this.windows.bubble === win) {
+        this.windows.bubble = null;
+      }
     });
 
     this.loadView(win, 'bubble');
@@ -154,6 +190,7 @@ export class DesktopWindowManager {
    * isolated via setContentProtection(true).
    */
   setHudVisible(visible: boolean): void {
+    this.hudVisible = visible;
     if (!visible) {
       if (this.windows.hud && !this.windows.hud.isDestroyed()) {
         this.windows.hud.hide();
@@ -163,8 +200,8 @@ export class DesktopWindowManager {
 
     if (!this.windows.hud || this.windows.hud.isDestroyed()) {
       const primary = screen.getPrimaryDisplay().workArea;
-      const width = 420;
-      const height = 60;
+      const width = 468;
+      const height = 64;
       const win = new BrowserWindow({
         width,
         height,
@@ -175,21 +212,26 @@ export class DesktopWindowManager {
         alwaysOnTop: true,
         resizable: false,
         skipTaskbar: true,
-        webPreferences: {
-          preload: this.preloadPath,
-          contextIsolation: true,
-          sandbox: true,
-          nodeIntegration: false,
-        },
+        show: false,
+        webPreferences: this.baseWebPreferences(true),
       });
 
+      this.hardenNavigation(win);
       win.setContentProtection(true);
       win.setAlwaysOnTop(true, 'floating');
       if (process.platform === 'darwin') {
         win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
       }
+      win.once('ready-to-show', () => {
+        if (!win.isDestroyed() && this.windows.hud === win && this.hudVisible) {
+          win.showInactive();
+          win.webContents.send('hud:state', this.hudState);
+        }
+      });
       win.on('closed', () => {
-        this.windows.hud = null;
+        if (this.windows.hud === win) {
+          this.windows.hud = null;
+        }
       });
       this.loadView(win, 'hud');
       this.windows.hud = win;
@@ -222,8 +264,15 @@ export class DesktopWindowManager {
    * Opens a full-display transparent overlay so the user can drag a custom capture region.
    */
   openRegionSelector(displayId?: string): Promise<CaptureRegion | null> {
+    if (this.pendingRegionFinish) {
+      const prevFinish = this.pendingRegionFinish;
+      this.pendingRegionFinish = null;
+      prevFinish(null);
+    }
     if (this.windows.region && !this.windows.region.isDestroyed()) {
-      this.windows.region.close();
+      const prevWin = this.windows.region;
+      this.windows.region = null;
+      prevWin.close();
     }
 
     const displays = screen.getAllDisplays();
@@ -232,7 +281,16 @@ export class DesktopWindowManager {
       screen.getPrimaryDisplay();
 
     return new Promise<CaptureRegion | null>((resolve) => {
-      this.pendingRegionResolve = resolve;
+      let settled = false;
+      const finish = (region: CaptureRegion | null) => {
+        if (settled) return;
+        settled = true;
+        if (this.pendingRegionFinish === finish) {
+          this.pendingRegionFinish = null;
+        }
+        resolve(region);
+      };
+      this.pendingRegionFinish = finish;
 
       const win = new BrowserWindow({
         x: target.bounds.x,
@@ -245,24 +303,31 @@ export class DesktopWindowManager {
         resizable: false,
         movable: false,
         skipTaskbar: true,
-        webPreferences: {
-          preload: this.preloadPath,
-          contextIsolation: true,
-          sandbox: true,
-          nodeIntegration: false,
-        },
+        enableLargerThanScreen: true,
+        show: false,
+        webPreferences: this.baseWebPreferences(true),
       });
 
+      this.hardenNavigation(win);
       win.setContentProtection(true);
       win.setAlwaysOnTop(true, 'screen-saver');
+      if (process.platform === 'darwin') {
+        win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      }
+
+      win.once('ready-to-show', () => {
+        if (!win.isDestroyed() && this.windows.region === win) {
+          win.setBounds(target.bounds);
+          win.show();
+          win.focus();
+        }
+      });
 
       win.on('closed', () => {
-        this.windows.region = null;
-        if (this.pendingRegionResolve) {
-          const done = this.pendingRegionResolve;
-          this.pendingRegionResolve = null;
-          done(null);
+        if (this.windows.region === win) {
+          this.windows.region = null;
         }
+        finish(null);
       });
 
       this.loadView(win, 'region');
@@ -271,12 +336,14 @@ export class DesktopWindowManager {
   }
 
   submitRegionSelection(region: CaptureRegion | null): void {
-    const done = this.pendingRegionResolve;
-    this.pendingRegionResolve = null;
+    const finish = this.pendingRegionFinish;
+    this.pendingRegionFinish = null;
     if (this.windows.region && !this.windows.region.isDestroyed()) {
-      this.windows.region.close();
+      const win = this.windows.region;
+      this.windows.region = null;
+      win.close();
     }
-    done?.(region);
+    finish?.(region);
   }
 
   getBubbleState(): CameraBubbleState {
@@ -284,18 +351,44 @@ export class DesktopWindowManager {
   }
 
   updateBubbleState(patch: Partial<CameraBubbleState>): CameraBubbleState {
-    this.bubbleState = { ...this.bubbleState, ...patch };
+    const next: CameraBubbleState = { ...this.bubbleState, ...patch };
+    if (typeof next.normSize === 'number' && Number.isFinite(next.normSize)) {
+      next.normSize = Math.min(0.45, Math.max(0.1, next.normSize));
+    }
+    if (typeof next.normX === 'number' && Number.isFinite(next.normX)) {
+      next.normX = Math.min(1, Math.max(0, next.normX));
+    }
+    if (typeof next.normY === 'number' && Number.isFinite(next.normY)) {
+      next.normY = Math.min(1, Math.max(0, next.normY));
+    }
+    this.bubbleState = next;
+
+    // Close the bubble window when hidden so webcam LED turns off & exclusive OS camera handle is released
+    if (!this.bubbleState.visible) {
+      if (this.windows.bubble && !this.windows.bubble.isDestroyed()) {
+        const win = this.windows.bubble;
+        this.windows.bubble = null;
+        win.close();
+      }
+      this.broadcastBubbleState();
+      return this.getBubbleState();
+    }
+
+    const alreadyOpen = Boolean(this.windows.bubble && !this.windows.bubble.isDestroyed());
     const win = this.ensureCameraBubbleWindow();
 
     if (patch.normSize !== undefined && !win.isDestroyed()) {
       const display = screen.getDisplayMatching(win.getBounds()).bounds;
       const pxSize = Math.max(96, Math.round(display.height * this.bubbleState.normSize));
-      win.setSize(pxSize, pxSize);
+      const x = Math.round(display.x + display.width * this.bubbleState.normX - pxSize / 2);
+      const y = Math.round(display.y + display.height * this.bubbleState.normY - pxSize / 2);
+      win.setResizable(true);
+      win.setBounds({ x, y, width: pxSize, height: pxSize });
+      win.setResizable(false);
     }
 
-    if (patch.visible !== undefined && !win.isDestroyed()) {
-      if (patch.visible) win.showInactive();
-      else win.hide();
+    if (alreadyOpen && !win.isDestroyed()) {
+      win.showInactive();
     }
 
     this.broadcastBubbleState();
@@ -311,12 +404,18 @@ export class DesktopWindowManager {
   }
 
   destroyOverlayWindows(): void {
+    this.hudVisible = false;
+    if (this.pendingRegionFinish) {
+      const finish = this.pendingRegionFinish;
+      this.pendingRegionFinish = null;
+      finish(null);
+    }
     for (const key of ['bubble', 'hud', 'region'] as const) {
       const win = this.windows[key];
+      this.windows[key] = null;
       if (win && !win.isDestroyed()) {
         win.close();
       }
-      this.windows[key] = null;
     }
   }
 }

@@ -36,24 +36,34 @@ export function setActiveCaptureSelection(sourceId: string, includeSystemAudio: 
 }
 
 /**
- * Spike A: Wires Electron's setDisplayMediaRequestHandler so getDisplayMedia()
- * receives the chosen display/window plus native OS system audio loopback
- * (macOS 13+ ScreenCaptureKit / Windows WASAPI) without virtual audio drivers.
+ * Wires Electron's setDisplayMediaRequestHandler so getDisplayMedia()
+ * receives the chosen display/window plus Windows WASAPI loopback audio
+ * when requested (Electron's 'loopback' audio string is Windows-only).
  */
 export function registerDisplayMediaHandler(): void {
-  session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+  session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
     try {
-      const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
-      const chosen =
-        (selection.sourceId ? sources.find((s) => s.id === selection.sourceId) : undefined) ??
-        sources[0];
+      const sources = await desktopCapturer.getSources({
+        types: ['screen', 'window'],
+        thumbnailSize: { width: 0, height: 0 },
+        fetchWindowIcons: false,
+      });
+
+      const chosen = selection.sourceId
+        ? sources.find((s) => s.id === selection.sourceId)
+        : sources[0];
 
       if (!chosen) {
         callback({});
         return;
       }
 
-      if (selection.includeSystemAudio) {
+      const useLoopback =
+        process.platform === 'win32' &&
+        request.audioRequested &&
+        selection.includeSystemAudio;
+
+      if (useLoopback) {
         callback({ video: chosen, audio: 'loopback' });
       } else {
         callback({ video: chosen });

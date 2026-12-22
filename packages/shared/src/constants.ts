@@ -84,6 +84,10 @@ export function computeLibraryStatusBadge(
     return { kind: 'uploading', label: 'Uploading…', daysRemaining: null };
   }
 
+  if (share.status === 'expired') {
+    return { kind: 'expired', label: 'Expired', daysRemaining: 0 };
+  }
+
   if (share.storageTier === 'byo') {
     return { kind: 'byo', label: 'BYO hosted · Permanent', daysRemaining: null };
   }
@@ -93,7 +97,7 @@ export function computeLibraryStatusBadge(
   }
 
   // Free hosted tier with expiry tracking
-  if (share.status === 'expired' || (share.expiresAt !== null && share.expiresAt <= nowMs)) {
+  if (share.expiresAt !== null && share.expiresAt <= nowMs) {
     return { kind: 'expired', label: 'Expired', daysRemaining: 0 };
   }
 

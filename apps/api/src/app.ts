@@ -24,6 +24,7 @@ import {
   authenticateBearerUser,
   formatAccountInfo,
   generateOpaqueToken,
+  resolveEffectiveUserPlan,
   sendMagicLinkEmail,
   sha256Hex,
 } from './auth.js';
@@ -41,7 +42,9 @@ import {
 import type { CommentRow, ReactionRow, UserRow, VideoRow, WorkerEnv } from './types.js';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
-const DEV_UPLOAD_SECRET_FALLBACK = 'yarn-dev-upload-secret-change-in-prod';
+const MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024;
+const MAX_TRANSCRIPT_BYTES = 5 * 1024 * 1024;
+const MAX_STRIPE_WEBHOOK_BYTES = 1024 * 1024;
 
 function parseExpiryDays(raw?: string): number {
   const parsed = Number(raw);
@@ -59,17 +62,20 @@ function getDeviceHash(headerValue: string | undefined): string | null {
 }
 
 function getClientIp(reqHeader: (name: string) => string | undefined): string {
-  return (
-    reqHeader('cf-connecting-ip') ??
-    reqHeader('x-forwarded-for')?.split(',')[0]?.trim() ??
-    'local-dev'
-  );
+  const cfIp = reqHeader('cf-connecting-ip')?.trim();
+  if (cfIp) return cfIp;
+  const xff = reqHeader('x-forwarded-for')?.split(',')[0]?.trim();
+  if (xff) return xff;
+  return 'local-dev';
 }
 
 function getDerivedCompanionKey(
   videoObjectKey: string,
   kind: 'video' | 'thumbnail' | 'transcript'
 ): string {
+  if (!videoObjectKey.endsWith('.mp4')) {
+    throw new Error('Invalid video object key suffix');
+  }
   if (kind === 'video') return videoObjectKey;
   if (kind === 'thumbnail') return videoObjectKey.replace(/\.mp4$/, '.jpg');
   return videoObjectKey.replace(/\.mp4$/, '.json');
@@ -79,14 +85,21 @@ function getBucketForTier(env: WorkerEnv, tier: 'free' | 'paid'): R2Bucket {
   return tier === 'paid' ? env.PAID_BUCKET : env.FREE_BUCKET;
 }
 
+/**
+ * Ownership rule:
+ * - If a video belongs to a signed-in user account (`owner_user_id !== null`),
+ *   require that authenticated user (preventing device-hash takeover on shared machines).
+ * - If a video is anonymous (`owner_user_id === null`), authorize by `owner_device_hash`.
+ */
 function isVideoOwner(
   video: Pick<VideoRow, 'owner_device_hash' | 'owner_user_id'>,
   deviceHash: string | null,
   user: UserRow | null
 ): boolean {
-  if (deviceHash && video.owner_device_hash === deviceHash) return true;
-  if (user && video.owner_user_id && video.owner_user_id === user.id) return true;
-  return false;
+  if (video.owner_user_id) {
+    return Boolean(user && user.id === video.owner_user_id);
+  }
+  return Boolean(deviceHash && video.owner_device_hash === deviceHash);
 }
 
 async function deleteHostedR2Objects(env: WorkerEnv, video: VideoRow): Promise<void> {
@@ -99,7 +112,99 @@ async function deleteHostedR2Objects(env: WorkerEnv, video: VideoRow): Promise<v
     getDerivedCompanionKey(video.r2_object_key, 'thumbnail'),
     getDerivedCompanionKey(video.r2_object_key, 'transcript'),
   ];
-  await Promise.all(keys.map((k) => bucket.delete(k).catch(() => undefined)));
+  await Promise.all(
+    keys.map((k) =>
+      bucket.delete(k).catch((err) => {
+        console.error(JSON.stringify({ event: 'r2_delete_failed', key: k, err: String(err) }));
+      })
+    )
+  );
+}
+
+function getAffectedRowCount(res: unknown): number {
+  const meta = (res as { meta?: { changes?: number } } | null)?.meta;
+  return typeof meta?.changes === 'number' ? meta.changes : 1;
+}
+
+/**
+ * Reads an upload body while strictly enforcing `maxBytes` without buffering unbounded data
+ * if a client omits or spoofs `Content-Length`.
+ */
+async function readBoundedUploadBody(
+  request: Request,
+  maxBytes: number
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; status: 400 | 413; error: string }> {
+  const declaredLenHeader = request.headers.get('content-length');
+  if (declaredLenHeader !== null) {
+    const declaredLen = Number(declaredLenHeader);
+    if (!Number.isFinite(declaredLen) || declaredLen <= 0) {
+      return { ok: false, status: 400, error: 'Invalid Content-Length header' };
+    }
+    if (declaredLen > maxBytes) {
+      return { ok: false, status: 413, error: 'Uploaded object size exceeds limit' };
+    }
+  }
+
+  if (!request.body) {
+    return { ok: false, status: 400, error: 'Missing request body' };
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, status: 413, error: 'Uploaded object size exceeds limit' };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (total === 0) {
+    return { ok: false, status: 413, error: 'Uploaded object cannot be empty' };
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, bytes: merged };
+}
+
+function parseSingleByteRange(
+  rangeHeader: string | null,
+  totalSize: number
+): { start: number; end: number } | 'invalid' | null {
+  if (!rangeHeader) return null;
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!match) return 'invalid';
+  const [, rawStart, rawEnd] = match;
+  if (!rawStart && !rawEnd) return 'invalid';
+
+  if (!rawStart && rawEnd) {
+    const suffix = Number(rawEnd);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'invalid';
+    const start = Math.max(0, totalSize - suffix);
+    return { start, end: totalSize - 1 };
+  }
+
+  const start = Number(rawStart);
+  const end = rawEnd ? Math.min(totalSize - 1, Number(rawEnd)) : totalSize - 1;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= totalSize || end < start) {
+    return 'invalid';
+  }
+  return { start, end };
 }
 
 async function buildUploadTarget(params: {
@@ -110,8 +215,9 @@ async function buildUploadTarget(params: {
   objectKey: string;
   kind: 'video' | 'thumbnail' | 'transcript';
   contentType: string;
+  contentLength?: number;
 }): Promise<UploadTarget> {
-  const { env, requestOrigin, videoId, tier, objectKey, kind, contentType } = params;
+  const { env, requestOrigin, videoId, tier, objectKey, kind, contentType, contentLength } = params;
   const bucketName =
     tier === 'paid'
       ? (env.PAID_BUCKET_NAME ?? 'yarn-paid')
@@ -125,17 +231,31 @@ async function buildUploadTarget(params: {
       bucketName,
       objectKey,
       contentType,
+      contentLength,
       expiresInSeconds: 1800,
     });
+    const headers: Record<string, string> = { 'Content-Type': contentType };
+    if (contentLength !== undefined) {
+      headers['Content-Length'] = String(contentLength);
+    }
     return {
       url: presigned,
       method: 'PUT',
-      headers: { 'Content-Type': contentType },
+      headers,
     };
   }
 
-  const secret = env.UPLOAD_SIGNING_SECRET ?? DEV_UPLOAD_SECRET_FALLBACK;
-  const token = await signWorkerUploadToken(secret, videoId, kind, Date.now() + 30 * 60 * 1000);
+  const secret = env.UPLOAD_SIGNING_SECRET?.trim();
+  if (!secret) {
+    throw new Error('UPLOAD_SIGNING_SECRET is not configured on this server');
+  }
+  const token = await signWorkerUploadToken(
+    secret,
+    videoId,
+    kind,
+    Date.now() + 30 * 60 * 1000,
+    objectKey
+  );
   return {
     url: `${requestOrigin.replace(/\/$/, '')}/api/v1/uploads/${videoId}/${kind}`,
     method: 'PUT',
@@ -150,7 +270,13 @@ export function createApp() {
   const app = new Hono<{ Bindings: WorkerEnv }>();
   const limiter = new MemoryRateLimiter();
 
-  app.use('/api/*', cors());
+  app.use(
+    '/api/*',
+    cors({
+      origin: '*',
+      exposeHeaders: ['Content-Length', 'Content-Range', 'Accept-Ranges', 'ETag'],
+    })
+  );
 
   app.get('/health', (c) => {
     return c.json({ ok: true, service: 'yarn-api' });
@@ -162,7 +288,7 @@ export function createApp() {
 
   app.post('/api/v1/auth/magic-link', async (c) => {
     const ip = getClientIp((h) => c.req.header(h));
-    if (!limiter.check(`magic:${ip}`, 10, 15 * 60 * 1000)) {
+    if (!limiter.check(`magic:ip:${ip}`, 10, 15 * 60 * 1000)) {
       return c.json({ error: 'Too many sign-in requests. Try again shortly.' }, 429);
     }
 
@@ -173,6 +299,16 @@ export function createApp() {
     }
 
     const email = parsed.data.email.toLowerCase();
+    if (!limiter.check(`magic:email:${email}`, 5, 15 * 60 * 1000)) {
+      return c.json({ error: 'Too many sign-in requests for this email. Try again shortly.' }, 429);
+    }
+
+    // Security: NEVER return raw devToken unless ALLOW_DEV_MAGIC_LINK is explicitly set to 'true'
+    const allowDevToken = c.env.ALLOW_DEV_MAGIC_LINK === 'true';
+    if (!allowDevToken && !c.env.RESEND_API_KEY) {
+      return c.json({ error: 'Email sign-in is not configured on this server yet.' }, 503);
+    }
+
     const rawToken = generateOpaqueToken(20);
     const tokenHash = await sha256Hex(rawToken);
     const now = Date.now();
@@ -186,7 +322,9 @@ export function createApp() {
       .run();
 
     const sent = await sendMagicLinkEmail(c.env, email, rawToken);
-    const allowDevToken = c.env.ALLOW_DEV_MAGIC_LINK === 'true' || !c.env.RESEND_API_KEY;
+    if (!allowDevToken && !sent) {
+      return c.json({ error: 'Failed to send sign-in email. Please try again.' }, 502);
+    }
 
     return c.json({
       ok: true,
@@ -196,6 +334,11 @@ export function createApp() {
   });
 
   app.post('/api/v1/auth/verify', async (c) => {
+    const ip = getClientIp((h) => c.req.header(h));
+    if (!limiter.check(`verify:${ip}`, 15, 15 * 60 * 1000)) {
+      return c.json({ error: 'Too many verification attempts. Try again shortly.' }, 429);
+    }
+
     const body = await c.req.json().catch(() => null);
     const parsed = VerifyMagicLinkSchema.safeParse(body);
     if (!parsed.success) {
@@ -214,9 +357,15 @@ export function createApp() {
       return c.json({ error: 'Verification token is invalid or expired' }, 401);
     }
 
-    await c.env.DB.prepare('UPDATE magic_links SET used_at = ? WHERE token_hash = ?')
-      .bind(now, tokenHash)
+    // Atomic single-use consumption prevents concurrent replay of the same magic link
+    const consumeRes = await c.env.DB.prepare(
+      'UPDATE magic_links SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?'
+    )
+      .bind(now, tokenHash, now)
       .run();
+    if (getAffectedRowCount(consumeRes) === 0) {
+      return c.json({ error: 'Verification token has already been used' }, 401);
+    }
 
     let user = await c.env.DB.prepare('SELECT * FROM users WHERE email = ?')
       .bind(link.email)
@@ -225,22 +374,27 @@ export function createApp() {
     if (!user) {
       const userId = `usr_${nanoid(12)}`;
       await c.env.DB.prepare(
-        `INSERT INTO users (id, email, plan, stripe_customer_id, stripe_subscription_id, storage_used_bytes, plan_expires_at, created_at)
+        `INSERT OR IGNORE INTO users (id, email, plan, stripe_customer_id, stripe_subscription_id, storage_used_bytes, plan_expires_at, created_at)
          VALUES (?, ?, 'free', NULL, NULL, 0, NULL, ?)`
       )
         .bind(userId, link.email, now)
         .run();
 
-      user = {
-        id: userId,
-        email: link.email,
-        plan: 'free',
-        stripe_customer_id: null,
-        stripe_subscription_id: null,
-        storage_used_bytes: 0,
-        plan_expires_at: null,
-        created_at: now,
-      };
+      user =
+        (await c.env.DB.prepare('SELECT * FROM users WHERE email = ?')
+          .bind(link.email)
+          .first<UserRow>()) ?? {
+          id: userId,
+          email: link.email,
+          plan: 'free',
+          stripe_customer_id: null,
+          stripe_subscription_id: null,
+          storage_used_bytes: 0,
+          plan_expires_at: null,
+          created_at: now,
+        };
+    } else {
+      user = await resolveEffectiveUserPlan(c.env.DB, user, now);
     }
 
     const sessionToken = generateOpaqueToken(32);
@@ -259,6 +413,16 @@ export function createApp() {
     });
   });
 
+  app.post('/api/v1/auth/logout', async (c) => {
+    const authHeader = c.req.header('authorization');
+    const match = authHeader ? /^Bearer\s+([A-Za-z0-9._-]+)$/i.exec(authHeader.trim()) : null;
+    if (match?.[1]) {
+      const tokenHash = await sha256Hex(match[1]);
+      await c.env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
+    }
+    return c.json({ ok: true });
+  });
+
   app.get('/api/v1/auth/me', async (c) => {
     const user = await authenticateBearerUser(c.env.DB, c.req.header('authorization'));
     if (!user) return c.json({ error: 'Unauthorized' }, 401);
@@ -269,27 +433,40 @@ export function createApp() {
     const user = await authenticateBearerUser(c.env.DB, c.req.header('authorization'));
     if (!user) return c.json({ error: 'Sign in first to subscribe to Paid Hosting ($10/mo)' }, 401);
 
+    if (!limiter.check(`checkout:${user.id}`, 10, 15 * 60 * 1000)) {
+      return c.json({ error: 'Too many checkout requests. Try again shortly.' }, 429);
+    }
+    if (user.plan === 'paid') {
+      return c.json({ error: 'You already have an active Paid Hosting subscription.' }, 409);
+    }
     if (!c.env.STRIPE_SECRET_KEY || !c.env.STRIPE_PRICE_ID_PAID_10) {
       return c.json({ error: 'Stripe billing is not configured on this server' }, 503);
     }
 
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.yarn.example').replace(/\/$/, '');
-    const session = await createStripeCheckoutSession({
-      stripeSecretKey: c.env.STRIPE_SECRET_KEY,
-      priceId: c.env.STRIPE_PRICE_ID_PAID_10,
-      userId: user.id,
-      email: user.email,
-      customerId: user.stripe_customer_id,
-      successUrl: `${webBase}/?billing=success`,
-      cancelUrl: `${webBase}/?billing=canceled`,
-    });
-
-    return c.json(session);
+    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://yarn-web-eu6.pages.dev').replace(/\/$/, '');
+    try {
+      const session = await createStripeCheckoutSession({
+        stripeSecretKey: c.env.STRIPE_SECRET_KEY,
+        priceId: c.env.STRIPE_PRICE_ID_PAID_10,
+        userId: user.id,
+        email: user.email,
+        customerId: user.stripe_customer_id,
+        successUrl: `${webBase}/?billing=success`,
+        cancelUrl: `${webBase}/?billing=canceled`,
+      });
+      return c.json(session);
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'stripe_checkout_error', err: String(err) }));
+      return c.json({ error: 'Unable to start billing checkout right now.' }, 502);
+    }
   });
 
   app.post('/api/v1/billing/portal', async (c) => {
     const user = await authenticateBearerUser(c.env.DB, c.req.header('authorization'));
     if (!user) return c.json({ error: 'Unauthorized' }, 401);
+    if (!limiter.check(`portal:${user.id}`, 20, 15 * 60 * 1000)) {
+      return c.json({ error: 'Too many billing portal requests. Try again shortly.' }, 429);
+    }
     if (!user.stripe_customer_id) {
       return c.json({ error: 'No active Stripe billing profile found for this account' }, 400);
     }
@@ -297,13 +474,18 @@ export function createApp() {
       return c.json({ error: 'Stripe billing is not configured on this server' }, 503);
     }
 
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.yarn.example').replace(/\/$/, '');
-    const portal = await createStripePortalSession({
-      stripeSecretKey: c.env.STRIPE_SECRET_KEY,
-      customerId: user.stripe_customer_id,
-      returnUrl: webBase,
-    });
-    return c.json(portal);
+    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://yarn-web-eu6.pages.dev').replace(/\/$/, '');
+    try {
+      const portal = await createStripePortalSession({
+        stripeSecretKey: c.env.STRIPE_SECRET_KEY,
+        customerId: user.stripe_customer_id,
+        returnUrl: webBase,
+      });
+      return c.json(portal);
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'stripe_portal_error', err: String(err) }));
+      return c.json({ error: 'Unable to open billing portal right now.' }, 502);
+    }
   });
 
   app.post('/api/v1/webhooks/stripe', async (c) => {
@@ -311,7 +493,16 @@ export function createApp() {
       return c.json({ error: 'Stripe webhook secret not configured' }, 503);
     }
 
+    const contentLength = Number(c.req.header('content-length') ?? '0');
+    if (Number.isFinite(contentLength) && contentLength > MAX_STRIPE_WEBHOOK_BYTES) {
+      return c.json({ error: 'Webhook payload too large' }, 413);
+    }
+
     const rawBody = await c.req.text();
+    if (rawBody.length > MAX_STRIPE_WEBHOOK_BYTES) {
+      return c.json({ error: 'Webhook payload too large' }, 413);
+    }
+
     const sigOk = await verifyStripeWebhookSignature(
       rawBody,
       c.req.header('stripe-signature'),
@@ -321,10 +512,12 @@ export function createApp() {
       return c.json({ error: 'Invalid Stripe signature' }, 400);
     }
 
-    const event = JSON.parse(rawBody) as {
+    let event: {
       type?: string;
       data?: {
         object?: {
+          mode?: string;
+          payment_status?: string;
           client_reference_id?: string;
           customer?: string;
           subscription?: string;
@@ -334,13 +527,25 @@ export function createApp() {
         };
       };
     };
+    try {
+      event = JSON.parse(rawBody);
+    } catch {
+      return c.json({ error: 'Malformed JSON payload' }, 400);
+    }
 
     const obj = event.data?.object;
     if (!obj) return c.json({ received: true });
 
     if (event.type === 'checkout.session.completed') {
+      // Only activate paid tier when checkout mode is subscription (or omitted in minimal mocks)
+      // and payment is not explicitly unpaid
+      const validMode = !obj.mode || obj.mode === 'subscription';
+      const validPayment =
+        !obj.payment_status ||
+        obj.payment_status === 'paid' ||
+        obj.payment_status === 'no_payment_required';
       const userId = obj.metadata?.user_id ?? obj.client_reference_id;
-      if (userId) {
+      if (userId && validMode && validPayment) {
         await c.env.DB.prepare(
           `UPDATE users
            SET plan = 'paid', stripe_customer_id = ?, stripe_subscription_id = ?, plan_expires_at = NULL
@@ -350,35 +555,62 @@ export function createApp() {
           .run();
       }
     } else if (event.type === 'customer.subscription.deleted') {
-      // Generous 30-day grace period so users can resubscribe or migrate links to BYO
+      // Generous 30-day grace period so users can resubscribe or migrate links to BYO.
+      // Scope by subscription ID when present so an older canceled sub cannot downgrade a newer active one.
       const graceEndsAt = Date.now() + PAID_CANCELLATION_GRACE_DAYS * MS_PER_DAY;
       const customerId = obj.customer ?? null;
       const subId = obj.id ?? null;
-      if (customerId || subId) {
+      if (subId) {
         await c.env.DB.prepare(
           `UPDATE users
-           SET plan = 'grace', plan_expires_at = ?
-           WHERE stripe_customer_id = ? OR stripe_subscription_id = ?`
+           SET plan = 'grace', plan_expires_at = COALESCE(plan_expires_at, ?)
+           WHERE stripe_subscription_id = ? OR (stripe_subscription_id IS NULL AND stripe_customer_id = ?)`
         )
-          .bind(graceEndsAt, customerId, subId)
+          .bind(graceEndsAt, subId, customerId)
+          .run();
+      } else if (customerId) {
+        await c.env.DB.prepare(
+          `UPDATE users
+           SET plan = 'grace', plan_expires_at = COALESCE(plan_expires_at, ?)
+           WHERE stripe_customer_id = ?`
+        )
+          .bind(graceEndsAt, customerId)
           .run();
       }
     } else if (event.type === 'customer.subscription.updated') {
       const customerId = obj.customer ?? null;
+      const subId = obj.id ?? null;
       const status = obj.status ?? '';
       if (customerId && (status === 'active' || status === 'trialing')) {
         await c.env.DB.prepare(
-          `UPDATE users SET plan = 'paid', plan_expires_at = NULL WHERE stripe_customer_id = ?`
+          `UPDATE users
+           SET plan = 'paid', stripe_subscription_id = COALESCE(?, stripe_subscription_id), plan_expires_at = NULL
+           WHERE stripe_customer_id = ?`
         )
-          .bind(customerId)
+          .bind(subId, customerId)
           .run();
-      } else if (customerId && (status === 'canceled' || status === 'unpaid')) {
+      } else if (
+        customerId &&
+        (status === 'canceled' || status === 'unpaid' || status === 'incomplete_expired')
+      ) {
         const graceEndsAt = Date.now() + PAID_CANCELLATION_GRACE_DAYS * MS_PER_DAY;
-        await c.env.DB.prepare(
-          `UPDATE users SET plan = 'grace', plan_expires_at = ? WHERE stripe_customer_id = ?`
-        )
-          .bind(graceEndsAt, customerId)
-          .run();
+        if (subId) {
+          await c.env.DB.prepare(
+            `UPDATE users
+             SET plan = 'grace', plan_expires_at = COALESCE(plan_expires_at, ?)
+             WHERE stripe_customer_id = ? AND (stripe_subscription_id = ? OR stripe_subscription_id IS NULL)`
+          )
+            .bind(graceEndsAt, customerId, subId)
+            .run();
+        } else {
+          await c.env.DB.prepare(
+            `UPDATE users
+             SET plan = 'grace', plan_expires_at = COALESCE(plan_expires_at, ?)
+             WHERE stripe_customer_id = ?`
+          )
+            .bind(graceEndsAt, customerId)
+            .run();
+        }
       }
     }
 
@@ -396,7 +628,11 @@ export function createApp() {
     }
 
     const ip = getClientIp((h) => c.req.header(h));
-    if (!limiter.check(`init:${ip}:${deviceHash}`, 20, 60 * 60 * 1000)) {
+    // Enforce IP limit first so rotating x-device-hash cannot bypass rate limiting
+    if (
+      !limiter.check(`init:ip:${ip}`, 25, 60 * 60 * 1000) ||
+      !limiter.check(`init:dev:${deviceHash}`, 20, 60 * 60 * 1000)
+    ) {
       return c.json({ error: 'Upload rate limit exceeded. Try again later.' }, 429);
     }
 
@@ -409,6 +645,18 @@ export function createApp() {
     const data = parsed.data;
     const authUser = await authenticateBearerUser(c.env.DB, c.req.header('authorization'));
 
+    // Look up existing video upfront so ownership and net storage delta are checked accurately
+    let existing: VideoRow | null = null;
+    if (data.existingVideoId) {
+      existing = await c.env.DB.prepare('SELECT * FROM videos WHERE id = ?')
+        .bind(data.existingVideoId)
+        .first<VideoRow>();
+
+      if (!existing || !isVideoOwner(existing, deviceHash, authUser)) {
+        return c.json({ error: 'Cannot restore or upgrade video not owned by this device/account' }, 403);
+      }
+    }
+
     if (data.storageTier === 'paid') {
       if (!authUser) {
         return c.json({ error: 'Sign in to use $10/mo Paid Hosting' }, 401);
@@ -419,7 +667,12 @@ export function createApp() {
           402
         );
       }
-      if (authUser.storage_used_bytes + data.sizeBytes > TIER_LIMITS.paid.accountSoftCapBytes) {
+      const reclaimedBytes =
+        existing && existing.storage_tier === 'paid' && existing.owner_user_id === authUser.id && existing.status === 'active'
+          ? existing.size_bytes
+          : 0;
+      const projectedUsed = Math.max(0, authUser.storage_used_bytes - reclaimedBytes) + data.sizeBytes;
+      if (projectedUsed > TIER_LIMITS.paid.accountSoftCapBytes) {
         return c.json(
           {
             error:
@@ -440,7 +693,7 @@ export function createApp() {
     const transcriptKey = getDerivedCompanionKey(objectKey, 'transcript');
 
     const requestOrigin = new URL(c.req.url).origin;
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.yarn.example').replace(/\/$/, '');
+    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://yarn-web-eu6.pages.dev').replace(/\/$/, '');
     const mediaBase = (
       data.storageTier === 'paid'
         ? (c.env.PAID_MEDIA_BASE_URL ?? `${requestOrigin}/api/v1/media/paid`)
@@ -451,30 +704,59 @@ export function createApp() {
     const thumbnailUrl = `${mediaBase}/${thumbKey}`;
     const transcriptUrl = data.hasTranscript ? `${mediaBase}/${transcriptKey}` : null;
 
-    if (data.existingVideoId) {
-      const existing = await c.env.DB.prepare('SELECT * FROM videos WHERE id = ?')
-        .bind(data.existingVideoId)
-        .first<VideoRow>();
+    let videoTarget: UploadTarget;
+    let thumbnailTarget: UploadTarget;
+    let transcriptTarget: UploadTarget | null;
+    try {
+      [videoTarget, thumbnailTarget, transcriptTarget] = await Promise.all([
+        buildUploadTarget({
+          env: c.env,
+          requestOrigin,
+          videoId,
+          tier: data.storageTier,
+          objectKey,
+          kind: 'video',
+          contentType: 'video/mp4',
+          contentLength: data.sizeBytes,
+        }),
+        buildUploadTarget({
+          env: c.env,
+          requestOrigin,
+          videoId,
+          tier: data.storageTier,
+          objectKey: thumbKey,
+          kind: 'thumbnail',
+          contentType: 'image/jpeg',
+        }),
+        data.hasTranscript
+          ? buildUploadTarget({
+              env: c.env,
+              requestOrigin,
+              videoId,
+              tier: data.storageTier,
+              objectKey: transcriptKey,
+              kind: 'transcript',
+              contentType: 'application/json',
+            })
+          : Promise.resolve(null),
+      ]);
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'upload_target_init_failed', err: String(err) }));
+      return c.json({ error: 'Upload storage is not configured on this server' }, 503);
+    }
 
-      if (!existing || !isVideoOwner(existing, deviceHash, authUser)) {
-        return c.json({ error: 'Cannot restore or upgrade video not owned by this device/account' }, 403);
-      }
-
-      // Clean up old hosted objects if moving tiers or re-uploading
+    if (existing) {
+      // Clean up old hosted objects & reclaim paid bytes atomically
+      const wasActivePaid =
+        existing.storage_tier === 'paid' && existing.owner_user_id && existing.status === 'active';
       await deleteHostedR2Objects(c.env, existing);
-      if (existing.storage_tier === 'paid' && existing.owner_user_id && existing.status === 'active') {
-        await c.env.DB.prepare(
-          'UPDATE users SET storage_used_bytes = MAX(0, storage_used_bytes - ?) WHERE id = ?'
-        )
-          .bind(existing.size_bytes, existing.owner_user_id)
-          .run();
-      }
 
-      await c.env.DB.prepare(
+      // Update created_at to `now` so restoring an expired (>45d) video is not killed by the 24h cron
+      const updateRes = await c.env.DB.prepare(
         `UPDATE videos
          SET owner_user_id = ?, title = ?, duration_ms = ?, width = ?, height = ?, size_bytes = ?,
              storage_tier = ?, media_url = ?, thumbnail_url = ?, r2_object_key = ?,
-             transcript_url = ?, status = 'uploading', expires_at = ?
+             transcript_url = ?, status = 'uploading', expires_at = ?, created_at = ?
          WHERE id = ?`
       )
         .bind(
@@ -490,9 +772,18 @@ export function createApp() {
           objectKey,
           transcriptUrl,
           expiresAt,
+          now,
           videoId
         )
         .run();
+
+      if (wasActivePaid && getAffectedRowCount(updateRes) > 0) {
+        await c.env.DB.prepare(
+          'UPDATE users SET storage_used_bytes = MAX(0, storage_used_bytes - ?) WHERE id = ?'
+        )
+          .bind(existing.size_bytes, existing.owner_user_id)
+          .run();
+      }
     } else {
       await c.env.DB.prepare(
         `INSERT INTO videos (
@@ -520,38 +811,6 @@ export function createApp() {
         .run();
     }
 
-    const [videoTarget, thumbnailTarget, transcriptTarget] = await Promise.all([
-      buildUploadTarget({
-        env: c.env,
-        requestOrigin,
-        videoId,
-        tier: data.storageTier,
-        objectKey,
-        kind: 'video',
-        contentType: 'video/mp4',
-      }),
-      buildUploadTarget({
-        env: c.env,
-        requestOrigin,
-        videoId,
-        tier: data.storageTier,
-        objectKey: thumbKey,
-        kind: 'thumbnail',
-        contentType: 'image/jpeg',
-      }),
-      data.hasTranscript
-        ? buildUploadTarget({
-            env: c.env,
-            requestOrigin,
-            videoId,
-            tier: data.storageTier,
-            objectKey: transcriptKey,
-            kind: 'transcript',
-            contentType: 'application/json',
-          })
-        : Promise.resolve(null),
-    ]);
-
     const response: InitVideoResponse = {
       id: videoId,
       shareUrl: `${webBase}/${videoId}`,
@@ -578,10 +837,9 @@ export function createApp() {
       return c.json({ error: 'Invalid upload kind' }, 400);
     }
 
-    const secret = c.env.UPLOAD_SIGNING_SECRET ?? DEV_UPLOAD_SECRET_FALLBACK;
-    const tokenOk = await verifyWorkerUploadToken(secret, id, kind, c.req.header('x-upload-token'));
-    if (!tokenOk) {
-      return c.json({ error: 'Invalid or expired upload token' }, 401);
+    const secret = c.env.UPLOAD_SIGNING_SECRET?.trim();
+    if (!secret) {
+      return c.json({ error: 'Direct worker uploads are disabled on this server' }, 503);
     }
 
     const row = await c.env.DB.prepare('SELECT * FROM videos WHERE id = ?')
@@ -590,25 +848,40 @@ export function createApp() {
     if (!row || !row.r2_object_key || (row.storage_tier !== 'free' && row.storage_tier !== 'paid')) {
       return c.json({ error: 'Upload session not found' }, 404);
     }
+    if (row.status !== 'uploading') {
+      return c.json({ error: 'Upload session is no longer accepting writes' }, 409);
+    }
 
-    const payload = await c.req.arrayBuffer();
+    const key = getDerivedCompanionKey(row.r2_object_key, kind);
+    const tokenOk = await verifyWorkerUploadToken(
+      secret,
+      id,
+      kind,
+      c.req.header('x-upload-token'),
+      key
+    );
+    if (!tokenOk) {
+      return c.json({ error: 'Invalid or expired upload token' }, 401);
+    }
+
     const maxBytes =
       kind === 'video'
         ? TIER_LIMITS[row.storage_tier].maxFileSizeBytes
         : kind === 'thumbnail'
-          ? 2 * 1024 * 1024
-          : 5 * 1024 * 1024;
-    if (payload.byteLength === 0 || payload.byteLength > maxBytes) {
-      return c.json({ error: 'Uploaded object size out of bounds' }, 413);
+          ? MAX_THUMBNAIL_BYTES
+          : MAX_TRANSCRIPT_BYTES;
+
+    const readResult = await readBoundedUploadBody(c.req.raw, maxBytes);
+    if (!readResult.ok) {
+      return c.json({ error: readResult.error }, readResult.status);
     }
 
     const bucket = getBucketForTier(c.env, row.storage_tier);
-    const key = getDerivedCompanionKey(row.r2_object_key, kind);
     const contentType =
       kind === 'video' ? 'video/mp4' : kind === 'thumbnail' ? 'image/jpeg' : 'application/json';
 
-    await bucket.put(key, payload, { httpMetadata: { contentType } });
-    return c.json({ ok: true, key, sizeBytes: payload.byteLength });
+    await bucket.put(key, readResult.bytes, { httpMetadata: { contentType } });
+    return c.json({ ok: true, key, sizeBytes: readResult.bytes.byteLength });
   });
 
   app.post('/api/v1/videos/:id/complete', async (c) => {
@@ -637,16 +910,19 @@ export function createApp() {
     if (row.storage_tier === 'byo' || !row.r2_object_key) {
       return c.json({ error: 'BYO videos do not use hosted R2 completion' }, 400);
     }
+    if (row.status !== 'uploading') {
+      return c.json({ error: 'Video upload is not in uploading state' }, 409);
+    }
 
     const bucket = getBucketForTier(c.env, row.storage_tier);
     const head = await bucket.head(row.r2_object_key);
-    if (!head) {
-      return c.json({ error: 'Uploaded video object not found in R2' }, 400);
+    if (!head || head.size <= 0) {
+      return c.json({ error: 'Uploaded video object not found or empty in R2' }, 400);
     }
 
     const tierMaxBytes = TIER_LIMITS[row.storage_tier].maxFileSizeBytes;
     if (head.size > tierMaxBytes) {
-      await bucket.delete(row.r2_object_key);
+      await deleteHostedR2Objects(c.env, row);
       await c.env.DB.prepare("UPDATE videos SET status = 'deleted' WHERE id = ?").bind(id).run();
       return c.json(
         {
@@ -656,16 +932,58 @@ export function createApp() {
       );
     }
 
-    const thumbUrl = parsed.data.hasThumbnail ? row.thumbnail_url : null;
-    const transcriptUrl = parsed.data.hasTranscript ? row.transcript_url : null;
+    // Verify companion thumbnail & transcript sizes/presence if claimed
+    let verifiedThumbUrl: string | null = null;
+    let totalActualBytes = head.size;
+    if (parsed.data.hasThumbnail && row.thumbnail_url) {
+      const thumbKey = getDerivedCompanionKey(row.r2_object_key, 'thumbnail');
+      const thumbHead = await bucket.head(thumbKey);
+      if (thumbHead && thumbHead.size > 0 && thumbHead.size <= MAX_THUMBNAIL_BYTES) {
+        verifiedThumbUrl = row.thumbnail_url;
+        totalActualBytes += thumbHead.size;
+      } else if (thumbHead) {
+        await bucket.delete(thumbKey).catch(() => undefined);
+      }
+    }
 
-    await c.env.DB.prepare(
+    let verifiedTranscriptUrl: string | null = null;
+    if (parsed.data.hasTranscript && row.transcript_url) {
+      const trKey = getDerivedCompanionKey(row.r2_object_key, 'transcript');
+      const trHead = await bucket.head(trKey);
+      if (trHead && trHead.size > 0 && trHead.size <= MAX_TRANSCRIPT_BYTES) {
+        verifiedTranscriptUrl = row.transcript_url;
+        totalActualBytes += trHead.size;
+      } else if (trHead) {
+        await bucket.delete(trKey).catch(() => undefined);
+      }
+    }
+
+    // Re-verify Paid 250 GB account fair-use cap against actual server-measured bytes
+    if (row.storage_tier === 'paid' && row.owner_user_id) {
+      const owner = await c.env.DB.prepare('SELECT * FROM users WHERE id = ?')
+        .bind(row.owner_user_id)
+        .first<UserRow>();
+      if (owner && owner.storage_used_bytes + totalActualBytes > TIER_LIMITS.paid.accountSoftCapBytes) {
+        await deleteHostedR2Objects(c.env, row);
+        await c.env.DB.prepare("UPDATE videos SET status = 'deleted' WHERE id = ?").bind(id).run();
+        return c.json(
+          { error: 'Actual uploaded size exceeds account fair-use cap (250 GB) and was purged.' },
+          413
+        );
+      }
+    }
+
+    const updateRes = await c.env.DB.prepare(
       `UPDATE videos
        SET status = 'active', size_bytes = ?, thumbnail_url = ?, transcript_url = ?
-       WHERE id = ?`
+       WHERE id = ? AND status = 'uploading'`
     )
-      .bind(head.size, thumbUrl, transcriptUrl, id)
+      .bind(head.size, verifiedThumbUrl, verifiedTranscriptUrl, id)
       .run();
+
+    if (getAffectedRowCount(updateRes) === 0) {
+      return c.json({ error: 'Video upload already completed or canceled' }, 409);
+    }
 
     if (row.storage_tier === 'paid' && row.owner_user_id) {
       await c.env.DB.prepare(
@@ -675,15 +993,15 @@ export function createApp() {
         .run();
     }
 
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.yarn.example').replace(/\/$/, '');
+    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://yarn-web-eu6.pages.dev').replace(/\/$/, '');
     return c.json({
       id,
       status: 'active',
       sizeBytes: head.size,
       shareUrl: `${webBase}/${id}`,
       mediaUrl: row.media_url,
-      thumbnailUrl: thumbUrl,
-      transcriptUrl,
+      thumbnailUrl: verifiedThumbUrl,
+      transcriptUrl: verifiedTranscriptUrl,
       expiresAt: row.expires_at,
     });
   });
@@ -707,8 +1025,17 @@ export function createApp() {
       return c.json({ error: 'Forbidden' }, 403);
     }
 
+    const delRes = await c.env.DB.prepare(
+      "UPDATE videos SET status = 'deleted' WHERE id = ? AND status != 'deleted'"
+    )
+      .bind(id)
+      .run();
+
+    if (getAffectedRowCount(delRes) === 0) {
+      return c.json({ error: 'Video already deleted' }, 404);
+    }
+
     await deleteHostedR2Objects(c.env, row);
-    await c.env.DB.prepare("UPDATE videos SET status = 'deleted' WHERE id = ?").bind(id).run();
 
     if (row.storage_tier === 'paid' && row.owner_user_id && row.status === 'active') {
       await c.env.DB.prepare(
@@ -721,7 +1048,7 @@ export function createApp() {
     return c.json({ ok: true, id, status: 'deleted' });
   });
 
-  app.get('/api/v1/media/:tier/*', async (c) => {
+  app.on(['GET', 'HEAD'], '/api/v1/media/:tier/*', async (c) => {
     const tier = c.req.param('tier');
     if (tier !== 'free' && tier !== 'paid') {
       return c.json({ error: 'Invalid media tier' }, 400);
@@ -729,12 +1056,46 @@ export function createApp() {
     const prefix = `/api/v1/media/${tier}/`;
     const pathname = new URL(c.req.url).pathname;
     const objectKey = pathname.startsWith(prefix) ? pathname.slice(prefix.length) : '';
-    if (!objectKey || objectKey.includes('..')) {
+    if (!objectKey || objectKey.includes('..') || objectKey.startsWith('/')) {
       return c.json({ error: 'Invalid object key' }, 400);
     }
 
     const bucket = getBucketForTier(c.env, tier);
-    const obj = await bucket.get(objectKey);
+    const rangeHeader = c.req.header('range') ?? null;
+
+    if (c.req.method === 'HEAD') {
+      const head = await bucket.head(objectKey);
+      if (!head) return c.json({ error: 'Media object not found' }, 404);
+      const headers = new Headers();
+      headers.set('Content-Type', head.httpMetadata?.contentType ?? 'application/octet-stream');
+      headers.set('Content-Length', String(head.size));
+      headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+      headers.set('Accept-Ranges', 'bytes');
+      headers.set('X-Content-Type-Options', 'nosniff');
+      headers.set('X-Robots-Tag', 'noindex, nofollow');
+      if (head.httpEtag) headers.set('ETag', head.httpEtag);
+      return new Response(null, { status: 200, headers });
+    }
+
+    const head = await bucket.head(objectKey);
+    if (!head) {
+      return c.json({ error: 'Media object not found' }, 404);
+    }
+
+    const parsedRange = parseSingleByteRange(rangeHeader, head.size);
+    if (parsedRange === 'invalid') {
+      return new Response('Range Not Satisfiable', {
+        status: 416,
+        headers: { 'Content-Range': `bytes */${head.size}` },
+      });
+    }
+
+    const obj = parsedRange
+      ? await bucket.get(objectKey, {
+          range: { offset: parsedRange.start, length: parsedRange.end - parsedRange.start + 1 },
+        })
+      : await bucket.get(objectKey);
+
     if (!obj) {
       return c.json({ error: 'Media object not found' }, 404);
     }
@@ -743,7 +1104,18 @@ export function createApp() {
     headers.set('Content-Type', obj.httpMetadata?.contentType ?? 'application/octet-stream');
     headers.set('Cache-Control', 'public, max-age=31536000, immutable');
     headers.set('Accept-Ranges', 'bytes');
+    headers.set('X-Content-Type-Options', 'nosniff');
     headers.set('X-Robots-Tag', 'noindex, nofollow');
+    if (obj.httpEtag) headers.set('ETag', obj.httpEtag);
+
+    if (parsedRange) {
+      const len = parsedRange.end - parsedRange.start + 1;
+      headers.set('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${head.size}`);
+      headers.set('Content-Length', String(len));
+      return new Response(obj.body, { status: 206, headers });
+    }
+
+    headers.set('Content-Length', String(head.size));
     return new Response(obj.body, { status: 200, headers });
   });
 
@@ -751,6 +1123,11 @@ export function createApp() {
     const deviceHash = getDeviceHash(c.req.header('x-device-hash'));
     if (!deviceHash) {
       return c.json({ error: 'Missing or invalid x-device-hash header' }, 400);
+    }
+
+    const ip = getClientIp((h) => c.req.header(h));
+    if (!limiter.check(`byo:ip:${ip}`, 30, 60 * 60 * 1000)) {
+      return c.json({ error: 'BYO registration rate limit exceeded. Try again later.' }, 429);
     }
 
     const authUser = await authenticateBearerUser(c.env.DB, c.req.header('authorization'));
@@ -763,7 +1140,7 @@ export function createApp() {
     const data = parsed.data;
     const now = Date.now();
     const videoId = data.existingVideoId ?? nanoid(10);
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://v.yarn.example').replace(/\/$/, '');
+    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://yarn-web-eu6.pages.dev').replace(/\/$/, '');
 
     if (data.existingVideoId) {
       const existing = await c.env.DB.prepare('SELECT * FROM videos WHERE id = ?')
@@ -774,22 +1151,16 @@ export function createApp() {
         return c.json({ error: 'Cannot migrate video not owned by this device/account' }, 403);
       }
 
-      // Free hosted R2 objects & reclaim paid storage quota when migrating to BYO
-      await deleteHostedR2Objects(c.env, existing);
-      if (existing.storage_tier === 'paid' && existing.owner_user_id && existing.status === 'active') {
-        await c.env.DB.prepare(
-          'UPDATE users SET storage_used_bytes = MAX(0, storage_used_bytes - ?) WHERE id = ?'
-        )
-          .bind(existing.size_bytes, existing.owner_user_id)
-          .run();
-      }
+      const oldSnapshot: VideoRow = { ...existing };
+      const wasActivePaid =
+        oldSnapshot.storage_tier === 'paid' && oldSnapshot.owner_user_id && oldSnapshot.status === 'active';
 
-      await c.env.DB.prepare(
+      const migrateRes = await c.env.DB.prepare(
         `UPDATE videos
          SET title = ?, duration_ms = ?, width = ?, height = ?, size_bytes = ?,
              storage_tier = 'byo', media_url = ?, thumbnail_url = ?, r2_object_key = NULL,
              transcript_url = ?, status = 'active', expires_at = NULL
-         WHERE id = ?`
+         WHERE id = ? AND storage_tier = ?`
       )
         .bind(
           data.title,
@@ -800,9 +1171,22 @@ export function createApp() {
           data.mediaUrl,
           data.thumbnailUrl ?? null,
           data.transcriptUrl ?? null,
-          videoId
+          videoId,
+          oldSnapshot.storage_tier
         )
         .run();
+
+      // Free hosted R2 objects & reclaim paid storage quota once when migration wins
+      if (getAffectedRowCount(migrateRes) > 0) {
+        await deleteHostedR2Objects(c.env, oldSnapshot);
+        if (wasActivePaid) {
+          await c.env.DB.prepare(
+            'UPDATE users SET storage_used_bytes = MAX(0, storage_used_bytes - ?) WHERE id = ?'
+          )
+            .bind(oldSnapshot.size_bytes, oldSnapshot.owner_user_id)
+            .run();
+        }
+      }
 
       return c.json(
         {
@@ -869,17 +1253,20 @@ export function createApp() {
         ? 'expired'
         : row.status;
 
-    const commentsRes = await c.env.DB.prepare(
-      'SELECT * FROM comments WHERE video_id = ? ORDER BY created_at ASC LIMIT 200'
-    )
-      .bind(id)
-      .all<CommentRow>();
-
-    const reactionsRes = await c.env.DB.prepare(
-      'SELECT * FROM reactions WHERE video_id = ? ORDER BY timestamp_ms ASC LIMIT 500'
-    )
-      .bind(id)
-      .all<ReactionRow>();
+    let comments: CommentRow[] = [];
+    let reactions: ReactionRow[] = [];
+    if (effectiveStatus === 'active') {
+      const [commentsRes, reactionsRes] = await Promise.all([
+        c.env.DB.prepare('SELECT * FROM comments WHERE video_id = ? ORDER BY created_at ASC LIMIT 200')
+          .bind(id)
+          .all<CommentRow>(),
+        c.env.DB.prepare('SELECT * FROM reactions WHERE video_id = ? ORDER BY timestamp_ms ASC LIMIT 500')
+          .bind(id)
+          .all<ReactionRow>(),
+      ]);
+      comments = commentsRes.results ?? [];
+      reactions = reactionsRes.results ?? [];
+    }
 
     const payload: PublicVideoPayload = {
       id: row.id,
@@ -890,12 +1277,12 @@ export function createApp() {
       sizeBytes: row.size_bytes,
       storageTier: row.storage_tier,
       mediaUrl: effectiveStatus === 'active' ? row.media_url : null,
-      thumbnailUrl: effectiveStatus === 'expired' ? null : row.thumbnail_url,
+      thumbnailUrl: effectiveStatus === 'active' ? row.thumbnail_url : null,
       transcriptUrl: effectiveStatus === 'active' ? row.transcript_url : null,
       status: effectiveStatus,
       expiresAt: row.expires_at,
       createdAt: row.created_at,
-      comments: (commentsRes.results ?? []).map((cm) => ({
+      comments: comments.map((cm) => ({
         id: cm.id,
         videoId: cm.video_id,
         parentId: cm.parent_id,
@@ -904,7 +1291,7 @@ export function createApp() {
         body: cm.body,
         createdAt: cm.created_at,
       })),
-      reactions: (reactionsRes.results ?? []).map((rx) => ({
+      reactions: reactions.map((rx) => ({
         id: rx.id,
         videoId: rx.video_id,
         emoji: rx.emoji as AllowedReaction,
@@ -929,16 +1316,38 @@ export function createApp() {
       return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
     }
 
-    const video = await c.env.DB.prepare('SELECT id, status FROM videos WHERE id = ?')
+    const video = await c.env.DB.prepare(
+      'SELECT id, status, expires_at, duration_ms FROM videos WHERE id = ?'
+    )
       .bind(id)
-      .first<{ id: string; status: string }>();
+      .first<{ id: string; status: string; expires_at: number | null; duration_ms: number }>();
 
-    if (!video || video.status === 'deleted' || video.status === 'expired') {
+    const now = Date.now();
+    if (
+      !video ||
+      video.status !== 'active' ||
+      (video.expires_at !== null && video.expires_at <= now)
+    ) {
       return c.json({ error: 'Video unavailable for comments' }, 404);
     }
 
+    const clampedTimestamp =
+      parsed.data.timestampMs !== null && parsed.data.timestampMs !== undefined
+        ? Math.min(parsed.data.timestampMs, video.duration_ms + 5000)
+        : null;
+
+    if (parsed.data.parentId) {
+      const parent = await c.env.DB.prepare(
+        'SELECT id FROM comments WHERE id = ? AND video_id = ?'
+      )
+        .bind(parsed.data.parentId, id)
+        .first<{ id: string }>();
+      if (!parent) {
+        return c.json({ error: 'Parent comment not found for this video' }, 400);
+      }
+    }
+
     const commentId = nanoid(12);
-    const now = Date.now();
     await c.env.DB.prepare(
       `INSERT INTO comments (id, video_id, parent_id, author_name, timestamp_ms, body, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`
@@ -948,7 +1357,7 @@ export function createApp() {
         id,
         parsed.data.parentId ?? null,
         parsed.data.authorName,
-        parsed.data.timestampMs ?? null,
+        clampedTimestamp,
         parsed.data.body,
         now
       )
@@ -960,7 +1369,7 @@ export function createApp() {
         videoId: id,
         parentId: parsed.data.parentId ?? null,
         authorName: parsed.data.authorName,
-        timestampMs: parsed.data.timestampMs ?? null,
+        timestampMs: clampedTimestamp,
         body: parsed.data.body,
         createdAt: now,
       },
@@ -986,9 +1395,15 @@ export function createApp() {
     if (!video) return c.json({ error: 'Video not found' }, 404);
     if (!isVideoOwner(video, deviceHash, authUser)) return c.json({ error: 'Forbidden' }, 403);
 
-    await c.env.DB.prepare('DELETE FROM comments WHERE id = ? AND video_id = ?')
-      .bind(commentId, id)
+    const res = await c.env.DB.prepare(
+      'DELETE FROM comments WHERE (id = ? OR parent_id = ?) AND video_id = ?'
+    )
+      .bind(commentId, commentId, id)
       .run();
+
+    if (getAffectedRowCount(res) === 0) {
+      return c.json({ error: 'Comment not found' }, 404);
+    }
 
     return c.json({ ok: true, id: commentId });
   });
@@ -1006,22 +1421,30 @@ export function createApp() {
       return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
     }
 
-    const video = await c.env.DB.prepare('SELECT id, status FROM videos WHERE id = ?')
+    const video = await c.env.DB.prepare(
+      'SELECT id, status, expires_at, duration_ms FROM videos WHERE id = ?'
+    )
       .bind(id)
-      .first<{ id: string; status: string }>();
+      .first<{ id: string; status: string; expires_at: number | null; duration_ms: number }>();
 
-    if (!video || video.status === 'deleted' || video.status === 'expired') {
+    const now = Date.now();
+    if (
+      !video ||
+      video.status !== 'active' ||
+      (video.expires_at !== null && video.expires_at <= now)
+    ) {
       return c.json({ error: 'Video unavailable for reactions' }, 404);
     }
 
+    const clampedTimestamp = Math.min(parsed.data.timestampMs, video.duration_ms + 5000);
     const reactionId = nanoid(12);
-    const now = Date.now();
+    const viewerHash = await sha256Hex(`rx:${id}:${ip}`);
 
     await c.env.DB.prepare(
       `INSERT INTO reactions (id, video_id, emoji, timestamp_ms, viewer_fingerprint, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`
     )
-      .bind(reactionId, id, parsed.data.emoji, parsed.data.timestampMs, ip, now)
+      .bind(reactionId, id, parsed.data.emoji, clampedTimestamp, viewerHash, now)
       .run();
 
     return c.json(
@@ -1029,7 +1452,7 @@ export function createApp() {
         id: reactionId,
         videoId: id,
         emoji: parsed.data.emoji,
-        timestampMs: parsed.data.timestampMs,
+        timestampMs: clampedTimestamp,
         createdAt: now,
       },
       201
@@ -1049,20 +1472,21 @@ export function createApp() {
       return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
     }
 
-    const video = await c.env.DB.prepare('SELECT id FROM videos WHERE id = ?')
+    const video = await c.env.DB.prepare('SELECT id, status FROM videos WHERE id = ?')
       .bind(id)
-      .first<{ id: string }>();
-    if (!video) {
+      .first<{ id: string; status: string }>();
+    if (!video || video.status === 'deleted') {
       return c.json({ error: 'Video not found' }, 404);
     }
 
     const reportId = nanoid(12);
     const now = Date.now();
+    const reporterHash = await sha256Hex(`rep:${id}:${ip}`);
     await c.env.DB.prepare(
       `INSERT INTO reports (id, video_id, reason, details, reporter_fingerprint, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`
     )
-      .bind(reportId, id, parsed.data.reason, parsed.data.details ?? null, ip, now)
+      .bind(reportId, id, parsed.data.reason, parsed.data.details ?? null, reporterHash, now)
       .run();
 
     return c.json({ ok: true, id: reportId }, 201);

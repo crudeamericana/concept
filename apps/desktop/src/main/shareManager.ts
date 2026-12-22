@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { readFile, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import QRCode from 'qrcode';
 import {
   remapTranscriptToEditedTimeline,
@@ -29,6 +31,22 @@ export async function generateQrSvg(url: string): Promise<string> {
   });
 }
 
+async function extractErrorText(res: Response): Promise<string> {
+  const raw = await res.text().catch(() => res.statusText);
+  try {
+    const parsed = JSON.parse(raw) as { error?: string; message?: string };
+    if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim();
+    if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
+  } catch {
+    // Plain text error
+  }
+  return raw.trim() || res.statusText;
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
 async function putWithRetry(
   fetchImpl: FetchLike,
   target: UploadTarget,
@@ -40,13 +58,64 @@ async function putWithRetry(
     try {
       const res = await fetchImpl(target.url, {
         method: target.method,
-        headers: target.headers,
+        headers: {
+          ...target.headers,
+          'content-length': String(body.byteLength),
+        },
         body: Buffer.from(body),
       });
-      if (res.ok) return;
-      const errText = await res.text().catch(() => '');
+      if (res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        return;
+      }
+      const errText = await extractErrorText(res);
       lastErr = new Error(`Upload failed (${res.status}): ${errText}`);
-      if (res.status >= 400 && res.status < 500) break;
+      if (!isRetryableStatus(res.status)) break;
+    } catch (err) {
+      lastErr = err;
+    }
+    if (attempt < maxAttempts) {
+      await new Promise((r) => setTimeout(r, 300 * attempt));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Upload failed after retries');
+}
+
+async function putFileWithRetry(
+  fetchImpl: FetchLike,
+  target: UploadTarget,
+  filePath: string,
+  sizeBytes: number,
+  maxAttempts = 3
+): Promise<void> {
+  // For custom mock fetchImpl in tests, fall back to buffer payload
+  if (fetchImpl !== fetch) {
+    const bytes = await readFile(filePath);
+    await putWithRetry(fetchImpl, target, bytes, maxAttempts);
+    return;
+  }
+
+  let lastErr: unknown = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const stream = Readable.toWeb(createReadStream(filePath)) as unknown as BodyInit;
+      const init: RequestInit & { duplex: 'half' } = {
+        method: target.method,
+        headers: {
+          ...target.headers,
+          'content-length': String(sizeBytes),
+        },
+        body: stream,
+        duplex: 'half',
+      };
+      const res = await fetchImpl(target.url, init);
+      if (res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        return;
+      }
+      const errText = await extractErrorText(res);
+      lastErr = new Error(`Upload failed (${res.status}): ${errText}`);
+      if (!isRetryableStatus(res.status)) break;
     } catch (err) {
       lastErr = err;
     }
@@ -80,6 +149,11 @@ export class ShareManager {
       onProgress?.({ recordingId, ...evt });
     };
 
+    const prevShare = rec.share;
+    const prevRemoteKey = this.db.getShareRemoteKey(rec.id);
+    const tempExportPath = path.join(rec.localDir, `export-${randomBytes(4).toString('hex')}.mp4`);
+    let markedUploading = false;
+
     try {
       // 1. Apply non-destructive project.json EDL (trim, cuts, speed, audio cleanup) and export faststart MP4
       emit({ stage: 'exporting', percent: 10, message: `Exporting edited ${storageTier} faststart MP4…` });
@@ -90,16 +164,19 @@ export class ShareManager {
         : null;
       const rnnoiseModelPath = this.aiModels?.getFirstInstalledByKind('denoise')?.localPath ?? null;
 
-      const exportPath = path.join(rec.localDir, 'export.mp4');
       const exported = await exportEdlToFaststartMp4({
         inputPath: rec.mediaPath,
-        outputPath: exportPath,
+        outputPath: tempExportPath,
         edl,
         storageTier,
         fps: rec.fps,
         resourcesRoot: this.resourcesRoot,
         rnnoiseModelPath,
       });
+
+      const exportedSizeBytes = (await stat(exported.outputPath)).size;
+      const exportedWidth = Math.max(160, exported.width ?? rec.width);
+      const exportedHeight = Math.max(120, exported.height ?? rec.height);
 
       const [deviceHash, sessionToken, settings] = await Promise.all([
         this.auth.getDeviceHash(),
@@ -108,7 +185,11 @@ export class ShareManager {
       ]);
 
       const existingVideoId =
-        rec.share && (rec.share.status === 'expired' || rec.share.status === 'active')
+        rec.share &&
+        (rec.share.status === 'active' ||
+          rec.share.status === 'expiring_soon' ||
+          rec.share.status === 'expired' ||
+          rec.share.status === 'uploading')
           ? rec.share.shareId
           : undefined;
 
@@ -121,7 +202,7 @@ export class ShareManager {
       }
 
       // -----------------------------------------------------------------------
-      // Path A: BYO Storage — bytes upload directly to user's S3/R2/B2 ($0 operator cost)
+      // Path A: BYO Storage — bytes stream directly to user's S3/R2/B2 ($0 operator cost)
       // -----------------------------------------------------------------------
       if (storageTier === 'byo') {
         const byoConfig = await this.auth.getByoCredentials();
@@ -159,8 +240,7 @@ export class ShareManager {
         }
 
         emit({ stage: 'uploading_video', percent: 55, message: 'Uploading video directly to your BYO bucket…' });
-        const videoBytes = await readFile(exported.outputPath);
-        const uploadedVideo = await client.putObject(`${baseName}.mp4`, videoBytes, 'video/mp4');
+        const uploadedVideo = await client.putFile(`${baseName}.mp4`, exported.outputPath, 'video/mp4');
 
         emit({ stage: 'completing', percent: 90, message: 'Registering permanent BYO share link…' });
         const regRes = await this.fetchImpl(`${settings.apiBaseUrl}/api/v1/videos/register-byo`, {
@@ -169,9 +249,9 @@ export class ShareManager {
           body: JSON.stringify({
             title: rec.title,
             durationMs: exported.durationMs || rec.durationMs,
-            width: rec.width,
-            height: rec.height,
-            sizeBytes: (await stat(exported.outputPath)).size,
+            width: exportedWidth,
+            height: exportedHeight,
+            sizeBytes: exportedSizeBytes,
             mediaUrl: uploadedVideo.publicUrl,
             thumbnailUrl,
             transcriptUrl,
@@ -180,7 +260,7 @@ export class ShareManager {
         });
 
         if (!regRes.ok) {
-          const msg = await regRes.text().catch(() => regRes.statusText);
+          const msg = await extractErrorText(regRes);
           throw new Error(`BYO link registration failed (${regRes.status}): ${msg}`);
         }
 
@@ -221,9 +301,9 @@ export class ShareManager {
         body: JSON.stringify({
           title: rec.title,
           durationMs: exported.durationMs || rec.durationMs,
-          width: rec.width,
-          height: storageTier === 'free' ? Math.min(rec.height, 1080) : Math.min(rec.height, 1440),
-          sizeBytes: exported.sizeBytes,
+          width: exportedWidth,
+          height: exportedHeight,
+          sizeBytes: exportedSizeBytes,
           storageTier,
           hasTranscript: editedTranscript !== null && editedTranscript.words.length > 0,
           existingVideoId,
@@ -231,7 +311,7 @@ export class ShareManager {
       });
 
       if (!initRes.ok) {
-        const msg = await initRes.text().catch(() => initRes.statusText);
+        const msg = await extractErrorText(initRes);
         throw new Error(`Share init failed (${initRes.status}): ${msg}`);
       }
 
@@ -247,6 +327,7 @@ export class ShareManager {
         uploadedAt: Date.now(),
         remoteKey: initData.objectKey,
       });
+      markedUploading = true;
 
       let uploadedThumb = false;
       if (rec.thumbnailPath) {
@@ -284,8 +365,12 @@ export class ShareManager {
         shareUrl: initData.shareUrl,
         message: 'Uploading video…',
       });
-      const videoBytes = await readFile(exported.outputPath);
-      await putWithRetry(this.fetchImpl, initData.uploadTargets.video, videoBytes);
+      await putFileWithRetry(
+        this.fetchImpl,
+        initData.uploadTargets.video,
+        exported.outputPath,
+        exportedSizeBytes
+      );
 
       emit({
         stage: 'completing',
@@ -299,7 +384,7 @@ export class ShareManager {
           method: 'POST',
           headers: authHeaders,
           body: JSON.stringify({
-            actualSizeBytes: (await stat(exported.outputPath)).size,
+            actualSizeBytes: exportedSizeBytes,
             hasThumbnail: uploadedThumb,
             hasTranscript: uploadedTranscript,
           }),
@@ -307,7 +392,7 @@ export class ShareManager {
       );
 
       if (!completeRes.ok) {
-        const msg = await completeRes.text().catch(() => completeRes.statusText);
+        const msg = await extractErrorText(completeRes);
         throw new Error(`Share completion failed (${completeRes.status}): ${msg}`);
       }
 
@@ -321,6 +406,7 @@ export class ShareManager {
         uploadedAt: Date.now(),
         remoteKey: initData.objectKey,
       });
+      markedUploading = false;
 
       const qrSvg = await generateQrSvg(initData.shareUrl);
       emit({
@@ -336,12 +422,22 @@ export class ShareManager {
         qrSvg,
       };
     } catch (err) {
+      // Never leave local DB stuck in 'uploading' after a failed share attempt
+      if (markedUploading) {
+        if (prevShare) {
+          this.db.upsertShare(rec.id, { ...prevShare, remoteKey: prevRemoteKey });
+        } else {
+          this.db.deleteShare(rec.id);
+        }
+      }
       emit({
         stage: 'error',
         percent: 0,
         message: err instanceof Error ? err.message : String(err),
       });
       throw err;
+    } finally {
+      await rm(tempExportPath, { force: true }).catch(() => undefined);
     }
   }
 
@@ -349,6 +445,7 @@ export class ShareManager {
     const rec = this.db.getRecordingById(recordingId);
     if (!rec || !rec.share) return rec;
 
+    const remoteKey = this.db.getShareRemoteKey(rec.id);
     const [deviceHash, sessionToken, settings] = await Promise.all([
       this.auth.getDeviceHash(),
       this.auth.getSessionToken(),
@@ -364,8 +461,26 @@ export class ShareManager {
     );
 
     if (!res.ok && res.status !== 404) {
-      const msg = await res.text().catch(() => res.statusText);
+      const msg = await extractErrorText(res);
       throw new Error(`Unpublish failed (${res.status}): ${msg}`);
+    }
+
+    // Best-effort cleanup of user's BYO bucket objects when unpublishing a BYO share
+    if (rec.share.storageTier === 'byo' && remoteKey) {
+      try {
+        const byoConfig = await this.auth.getByoCredentials();
+        if (byoConfig) {
+          const client = new ByoS3Client(byoConfig, this.fetchImpl);
+          const keysToDelete = [remoteKey];
+          if (remoteKey.endsWith('.mp4')) {
+            const stem = remoteKey.slice(0, -4);
+            keysToDelete.push(`${stem}.jpg`, `${stem}.json`);
+          }
+          await Promise.allSettled(keysToDelete.map((key) => client.deleteObject(key)));
+        }
+      } catch {
+        // Non-fatal BYO object cleanup failure
+      }
     }
 
     return this.db.upsertShare(rec.id, {

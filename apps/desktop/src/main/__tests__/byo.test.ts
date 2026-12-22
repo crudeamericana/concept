@@ -96,6 +96,44 @@ describe('BYO S3/R2 client & keychain credential redaction', () => {
     expect(bucket.size).toBe(0);
   });
 
+  it('fails range206Ok when public URL returns 200 instead of 206 and still cleans up probe object', async () => {
+    const bucket = new Map<string, Uint8Array>();
+
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+
+      if (method === 'PUT') {
+        const key = url.replace('https://acc123.r2.cloudflarestorage.com/my-videos/', '');
+        bucket.set(key, new Uint8Array(init?.body as Buffer));
+        return new Response(null, { status: 200 });
+      }
+      if (method === 'HEAD') return new Response(null, { status: 200 });
+      if (method === 'GET') {
+        // Broken CDN ignoring Range header and returning full 200
+        return new Response('full-body', {
+          status: 200,
+          headers: { 'Access-Control-Allow-Origin': '*' },
+        });
+      }
+      if (method === 'DELETE') {
+        const key = url.replace('https://acc123.r2.cloudflarestorage.com/my-videos/', '');
+        bucket.delete(key);
+        return new Response(null, { status: 204 });
+      }
+      return new Response('Unhandled', { status: 500 });
+    }) as typeof fetch;
+
+    const client = new ByoS3Client(SAMPLE_BYO_CONFIG, mockFetch);
+    const res = await client.testConnection();
+    expect(res.ok).toBe(false);
+    expect(res.canWrite).toBe(true);
+    expect(res.publicHeadOk).toBe(true);
+    expect(res.range206Ok).toBe(false);
+    expect(res.cleanedUp).toBe(true);
+    expect(bucket.size).toBe(0);
+  });
+
   it('uploads directly to BYO bucket and registers permanent link (preserving existingVideoId)', async () => {
     const caps = await probeFfmpeg();
     if (!caps.available || !caps.binaryPath || !caps.preferredH264Encoder) {

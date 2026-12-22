@@ -36,6 +36,7 @@ export interface R2PresignInput {
   bucketName: string;
   objectKey: string;
   contentType: string;
+  contentLength?: number;
   expiresInSeconds?: number;
   now?: Date;
 }
@@ -60,12 +61,24 @@ export async function createR2PresignedPutUrl(input: R2PresignInput): Promise<st
     .map(encodeRfc3986)
     .join('/')}`;
 
+  const headerPairs: [string, string][] = [
+    ['content-type', input.contentType],
+    ['host', host],
+  ];
+  if (input.contentLength !== undefined && Number.isInteger(input.contentLength) && input.contentLength > 0) {
+    headerPairs.push(['content-length', String(input.contentLength)]);
+  }
+  headerPairs.sort((a, b) => a[0].localeCompare(b[0]));
+
+  const signedHeaders = headerPairs.map(([k]) => k).join(';');
+  const canonicalHeaders = `${headerPairs.map(([k, v]) => `${k}:${v}`).join('\n')}\n`;
+
   const queryParams: [string, string][] = [
     ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
     ['X-Amz-Credential', `${input.accessKeyId}/${credentialScope}`],
     ['X-Amz-Date', iso],
     ['X-Amz-Expires', String(expires)],
-    ['X-Amz-SignedHeaders', 'content-type;host'],
+    ['X-Amz-SignedHeaders', signedHeaders],
   ];
 
   const canonicalQuery = queryParams
@@ -73,13 +86,12 @@ export async function createR2PresignedPutUrl(input: R2PresignInput): Promise<st
     .sort()
     .join('&');
 
-  const canonicalHeaders = `content-type:${input.contentType}\nhost:${host}\n`;
   const canonicalRequest = [
     'PUT',
     canonicalUri,
     canonicalQuery,
     canonicalHeaders,
-    'content-type;host',
+    signedHeaders,
     'UNSIGNED-PAYLOAD',
   ].join('\n');
 
@@ -100,16 +112,17 @@ export async function createR2PresignedPutUrl(input: R2PresignInput): Promise<st
 }
 
 /**
- * Signs a short-lived upload token for Worker-proxied direct R2 uploads in local dev
- * (when R2 S3 API keys are not configured).
+ * Signs a short-lived upload token bound to videoId, kind, and exact R2 objectKey
+ * so tokens cannot be replayed across re-uploads or after completion.
  */
 export async function signWorkerUploadToken(
   secret: string,
   videoId: string,
   kind: 'video' | 'thumbnail' | 'transcript',
-  expiresAtMs: number
+  expiresAtMs: number,
+  objectKey: string
 ): Promise<string> {
-  const payload = `${videoId}:${kind}:${expiresAtMs}`;
+  const payload = `${videoId}:${kind}:${objectKey}:${expiresAtMs}`;
   const sig = toHex(await hmacSha256(encoder.encode(secret), payload));
   return `${expiresAtMs}.${sig}`;
 }
@@ -119,9 +132,10 @@ export async function verifyWorkerUploadToken(
   videoId: string,
   kind: 'video' | 'thumbnail' | 'transcript',
   token: string | undefined,
+  objectKey: string,
   nowMs: number = Date.now()
 ): Promise<boolean> {
-  if (!token) return false;
+  if (!secret || !token || !objectKey) return false;
   const dot = token.indexOf('.');
   if (dot <= 0) return false;
 
@@ -129,7 +143,7 @@ export async function verifyWorkerUploadToken(
   const providedSig = token.slice(dot + 1);
   if (!Number.isFinite(expiresAtMs) || expiresAtMs < nowMs) return false;
 
-  const expected = await signWorkerUploadToken(secret, videoId, kind, expiresAtMs);
+  const expected = await signWorkerUploadToken(secret, videoId, kind, expiresAtMs, objectKey);
   const expectedSig = expected.slice(expected.indexOf('.') + 1);
   if (providedSig.length !== expectedSig.length) return false;
 

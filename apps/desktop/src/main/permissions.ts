@@ -61,8 +61,19 @@ export function getMediaPermissionsStatus(): MediaPermissionsStatus {
     };
   }
 
-  // Windows & Linux grant screen capture without a pre-flight TCC prompt;
-  // camera/mic prompts trigger automatically on getUserMedia().
+  if (process.platform === 'win32') {
+    const camera = normalizeStatus(systemPreferences.getMediaAccessStatus('camera'));
+    const microphone = normalizeStatus(systemPreferences.getMediaAccessStatus('microphone'));
+    return {
+      platform: process.platform,
+      screen: 'granted',
+      camera,
+      microphone,
+      allGranted: camera === 'granted' && microphone === 'granted',
+    };
+  }
+
+  // Linux grants capture permissions dynamically on getDisplayMedia / getUserMedia.
   return {
     platform: process.platform,
     screen: 'granted',

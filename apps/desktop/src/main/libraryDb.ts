@@ -102,6 +102,7 @@ const SELECT_WITH_SHARE_SQL = `
  */
 export class LibraryDatabase {
   private readonly db: DatabaseSync;
+  private closed = false;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -110,6 +111,7 @@ export class LibraryDatabase {
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.migrate();
   }
 
@@ -206,10 +208,13 @@ export class LibraryDatabase {
 
   listRecordings(search?: string): LocalRecording[] {
     const trimmed = search?.trim();
-    const rows = trimmed
+    const escaped = trimmed ? trimmed.replace(/[\\%_]/g, '\\$&') : '';
+    const rows = escaped
       ? (this.db
-          .prepare(`${SELECT_WITH_SHARE_SQL} WHERE LOWER(r.title) LIKE LOWER(?) ORDER BY r.created_at DESC`)
-          .all(`%${trimmed}%`) as unknown as RecordingJoinedRow[])
+          .prepare(
+            `${SELECT_WITH_SHARE_SQL} WHERE LOWER(r.title) LIKE LOWER(?) ESCAPE '\\' ORDER BY r.created_at DESC`
+          )
+          .all(`%${escaped}%`) as unknown as RecordingJoinedRow[])
       : (this.db
           .prepare(`${SELECT_WITH_SHARE_SQL} ORDER BY r.created_at DESC`)
           .all() as unknown as RecordingJoinedRow[]);
@@ -217,7 +222,7 @@ export class LibraryDatabase {
   }
 
   renameRecording(id: string, title: string): LocalRecording | null {
-    const clean = title.trim();
+    const clean = title.trim().slice(0, 160);
     if (!clean) return this.getRecordingById(id);
     const now = Date.now();
     this.db
@@ -239,6 +244,18 @@ export class LibraryDatabase {
     if (!existing) return null;
     this.db.prepare('DELETE FROM recordings WHERE id = ?').run(id);
     return existing;
+  }
+
+  getShareRemoteKey(recordingId: string): string | null {
+    const row = this.db
+      .prepare('SELECT remote_key FROM shares WHERE recording_id = ?')
+      .get(recordingId) as { remote_key: string | null } | undefined;
+    return row?.remote_key ?? null;
+  }
+
+  deleteShare(recordingId: string): LocalRecording | null {
+    this.db.prepare('DELETE FROM shares WHERE recording_id = ?').run(recordingId);
+    return this.getRecordingById(recordingId);
   }
 
   upsertShare(
@@ -369,6 +386,8 @@ export class LibraryDatabase {
   }
 
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.db.close();
   }
 }

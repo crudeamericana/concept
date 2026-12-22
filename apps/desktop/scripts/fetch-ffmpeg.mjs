@@ -1,5 +1,5 @@
-import { chmod, mkdir, rm, stat, writeFile } from 'node:fs/promises';
-import { createWriteStream, existsSync } from 'node:fs';
+import { chmod, copyFile, mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createReadStream, createWriteStream, existsSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
@@ -19,7 +19,7 @@ const BTBN_WIN64_LGPL_URL =
 
 async function downloadFile(url, destPath) {
   console.log(`Downloading ${url} -> ${destPath}`);
-  const res = await fetch(url, { redirect: 'follow' });
+  const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(120_000) });
   if (!res.ok || !res.body) {
     throw new Error(`Download failed (${res.status} ${res.statusText}): ${url}`);
   }
@@ -40,17 +40,36 @@ async function fetchDarwin(arch) {
     }
   }
 
-  const gzPath = path.join(os.tmpdir(), `ffmpeg-darwin-${arch}.gz`);
-  await downloadFile(`${FFMPEG_STATIC_BASE}/ffmpeg-darwin-${arch}.gz`, gzPath);
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const gzPath = path.join(os.tmpdir(), `ffmpeg-darwin-${arch}-${stamp}.gz`);
+  const tmpBin = `${binPath}.${stamp}.tmp`;
+  try {
+    await downloadFile(`${FFMPEG_STATIC_BASE}/ffmpeg-darwin-${arch}.gz`, gzPath);
+    await pipeline(createReadStream(gzPath), createGunzip(), createWriteStream(tmpBin));
+    await chmod(tmpBin, 0o755);
+    await rename(tmpBin, binPath);
+    await downloadFile(`${FFMPEG_STATIC_BASE}/darwin-${arch}.LICENSE`, licensePath);
+  } finally {
+    await rm(gzPath, { force: true }).catch(() => undefined);
+    await rm(tmpBin, { force: true }).catch(() => undefined);
+  }
 
-  const { createReadStream } = await import('node:fs');
-  await pipeline(createReadStream(gzPath), createGunzip(), createWriteStream(binPath));
-  await chmod(binPath, 0o755);
-  await rm(gzPath, { force: true });
-
-  await downloadFile(`${FFMPEG_STATIC_BASE}/darwin-${arch}.LICENSE`, licensePath);
   const info = await stat(binPath);
   console.log(`Bundled darwin-${arch} ffmpeg (${Math.round(info.size / 1e6)} MB)`);
+}
+
+async function findFileRecursive(dir, filename) {
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const hit = await findFileRecursive(full, filename);
+      if (hit) return hit;
+    } else if (entry.name.toLowerCase() === filename.toLowerCase()) {
+      return full;
+    }
+  }
+  return null;
 }
 
 async function fetchWin32X64() {
@@ -67,51 +86,49 @@ async function fetchWin32X64() {
     }
   }
 
-  const zipPath = path.join(os.tmpdir(), 'ffmpeg-win64-lgpl.zip');
-  const extractDir = path.join(os.tmpdir(), `ffmpeg-win64-extract-${Date.now()}`);
-  await mkdir(extractDir, { recursive: true });
-  await downloadFile(BTBN_WIN64_LGPL_URL, zipPath);
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const zipPath = path.join(os.tmpdir(), `ffmpeg-win64-lgpl-${stamp}.zip`);
+  const extractDir = path.join(os.tmpdir(), `ffmpeg-win64-extract-${stamp}`);
+  const tmpBin = `${binPath}.${stamp}.tmp`;
 
-  const zipStat = await stat(zipPath);
-  console.log(`Downloaded win64 LGPL zip (${Math.round(zipStat.size / 1e6)} MB)`);
+  try {
+    await mkdir(extractDir, { recursive: true });
+    await downloadFile(BTBN_WIN64_LGPL_URL, zipPath);
 
-  if (process.platform === 'win32') {
-    await execFileAsync('tar.exe', ['-xf', zipPath, '-C', extractDir]);
-  } else {
-    await execFileAsync('unzip', ['-q', '-o', zipPath, '-d', extractDir]);
-  }
+    const zipStat = await stat(zipPath);
+    console.log(`Downloaded win64 LGPL zip (${Math.round(zipStat.size / 1e6)} MB)`);
 
-  const { readdir, copyFile } = await import('node:fs/promises');
-  async function findFileRecursive(dir, filename) {
-    const entries = await readdir(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        const hit = await findFileRecursive(full, filename);
-        if (hit) return hit;
-      } else if (entry.name.toLowerCase() === filename.toLowerCase()) {
-        return full;
-      }
+    if (process.platform === 'win32') {
+      // Explicitly invoke Windows bsdtar in System32 so Git GNU tar.exe on PATH cannot hijack .zip extraction
+      const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+      const systemTar = path.join(sysRoot, 'System32', 'tar.exe');
+      const tarBin = existsSync(systemTar) ? systemTar : 'tar.exe';
+      await execFileAsync(tarBin, ['-xf', zipPath, '-C', extractDir]);
+    } else {
+      await execFileAsync('unzip', ['-q', '-o', zipPath, '-d', extractDir]);
     }
-    return null;
+
+    const foundExe = await findFileRecursive(extractDir, 'ffmpeg.exe');
+    if (!foundExe) {
+      const top = await readdir(extractDir);
+      throw new Error(`ffmpeg.exe not found inside ${zipPath} (top-level entries: ${top.join(', ')})`);
+    }
+
+    await copyFile(foundExe, tmpBin);
+    await rename(tmpBin, binPath);
+
+    const srcLicense = await findFileRecursive(extractDir, 'LICENSE.txt');
+    if (srcLicense) {
+      await copyFile(srcLicense, licensePath);
+    } else {
+      await writeFile(licensePath, 'FFmpeg LGPL build from https://github.com/BtbN/FFmpeg-Builds\n');
+    }
+  } finally {
+    await rm(zipPath, { force: true }).catch(() => undefined);
+    await rm(extractDir, { recursive: true, force: true }).catch(() => undefined);
+    await rm(tmpBin, { force: true }).catch(() => undefined);
   }
 
-  const foundExe = await findFileRecursive(extractDir, 'ffmpeg.exe');
-  if (!foundExe) {
-    const top = await readdir(extractDir);
-    throw new Error(`ffmpeg.exe not found inside ${zipPath} (top-level entries: ${top.join(', ')})`);
-  }
-
-  await copyFile(foundExe, binPath);
-  const srcLicense = await findFileRecursive(extractDir, 'LICENSE.txt');
-  if (srcLicense) {
-    await copyFile(srcLicense, licensePath);
-  } else {
-    await writeFile(licensePath, 'FFmpeg LGPL build from https://github.com/BtbN/FFmpeg-Builds\n');
-  }
-
-  await rm(zipPath, { force: true });
-  await rm(extractDir, { recursive: true, force: true });
   const info = await stat(binPath);
   console.log(`Bundled win32-x64 ffmpeg.exe (${Math.round(info.size / 1e6)} MB)`);
 }

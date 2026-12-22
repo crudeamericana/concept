@@ -241,5 +241,67 @@ describe('Library status badges', () => {
       computeLibraryStatusBadge({ storageTier: 'paid', status: 'active', expiresAt: null }, now)
         .kind
     ).toBe('paid');
+    // Expired status must win over tier even for paid or BYO records
+    expect(
+      computeLibraryStatusBadge({ storageTier: 'paid', status: 'expired', expiresAt: null }, now)
+        .kind
+    ).toBe('expired');
+    expect(
+      computeLibraryStatusBadge({ storageTier: 'byo', status: 'expired', expiresAt: null }, now)
+        .kind
+    ).toBe('expired');
   });
 });
+
+describe('Hardening regressions (SSRF, portrait, EDL safety, Unicode & bigram gaps)', () => {
+  it('blocks trailing-dot localhost, CGNAT, and IANA reserved IPv4 ranges while allowing portrait 1080x1920', () => {
+    expect(isValidByoPublicUrl('https://localhost./abc.mp4')).toBe(false);
+    expect(isValidByoPublicUrl('https://127.0.0.1./abc.mp4')).toBe(false);
+    expect(isValidByoPublicUrl('https://100.64.0.1/abc.mp4')).toBe(false);
+    expect(isValidByoPublicUrl('https://192.0.2.1/abc.mp4')).toBe(false);
+    expect(isValidByoPublicUrl('https://198.51.100.5/abc.mp4')).toBe(false);
+    expect(isValidByoPublicUrl('https://203.0.113.9/abc.mp4')).toBe(false);
+    expect(isValidByoPublicUrl('https://224.0.0.1/abc.mp4')).toBe(false);
+
+    // Portrait 1080x1920 fits within free tier 1080p cap (short edge <= 1080, long edge <= 1920)
+    expect(
+      InitVideoRequestSchema.safeParse({
+        title: 'Portrait Mobile Clip',
+        durationMs: 30_000,
+        width: 1080,
+        height: 1920,
+        sizeBytes: 25 * 1024 * 1024,
+        storageTier: 'free',
+      }).success
+    ).toBe(true);
+  });
+
+  it('guards EDL trim/duration against NaN and does not resurrect interior cuts', () => {
+    const withCut = [
+      { startMs: 0, endMs: 4000 },
+      { startMs: 6000, endMs: 10000 },
+    ];
+    // Trimming bounds inside the cut window returns empty or preserves only kept overlap, never resurrects cut
+    expect(trimEdlBounds(withCut, 4200, 5800)).toEqual(withCut);
+    // NaN/non-finite bounds safely leave segments untouched instead of poisoning
+    expect(trimEdlBounds(withCut, Number.NaN, 9000)).toEqual(withCut);
+    expect(computeEditedDurationMs({ keepSegments: withCut, speed: 0 })).toBe(8000);
+    expect(computeEditedDurationMs({ keepSegments: withCut, speed: Number.NaN })).toBe(8000);
+  });
+
+  it('handles Unicode words in extractive title and enforces <=500ms gap on bigram fillers', () => {
+    const words = [
+      { id: '1', text: 'you', startMs: 0, endMs: 200 },
+      // 900ms gap > 500ms => NOT a "you know" filler bigram
+      { id: '2', text: 'know', startMs: 1100, endMs: 1400 },
+      { id: '3', text: 'café', startMs: 1500, endMs: 1800 },
+      { id: '4', text: 'résumé', startMs: 1850, endMs: 2200 },
+      { id: '5', text: 'review', startMs: 2250, endMs: 2600 },
+    ];
+    const detected = detectFillerAndPauseIntervals(words);
+    expect(detected.fillerIntervals).toEqual([]);
+    const title = generateExtractiveTitle({ words });
+    expect(title).toBe('Café résumé review');
+  });
+});
+

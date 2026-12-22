@@ -120,14 +120,22 @@ export function resolveFfmpegBinary(resourcesRoot?: string): string {
   return exe;
 }
 
+const probeCache = new Map<string, FfmpegCapabilities>();
+
+export function clearFfmpegProbeCache(): void {
+  probeCache.clear();
+}
+
 export async function probeFfmpeg(resourcesRoot?: string): Promise<FfmpegCapabilities> {
   const binaryPath = resolveFfmpegBinary(resourcesRoot);
+  const cached = probeCache.get(binaryPath);
+  if (cached) return cached;
 
   try {
     const [verRes, encRes, fltRes] = await Promise.all([
-      execFileAsync(binaryPath, ['-version'], { timeout: 5000 }),
-      execFileAsync(binaryPath, ['-hide_banner', '-encoders'], { timeout: 5000 }),
-      execFileAsync(binaryPath, ['-hide_banner', '-filters'], { timeout: 5000 }),
+      execFileAsync(binaryPath, ['-version'], { timeout: 15_000 }),
+      execFileAsync(binaryPath, ['-hide_banner', '-encoders'], { timeout: 15_000 }),
+      execFileAsync(binaryPath, ['-hide_banner', '-filters'], { timeout: 15_000 }),
     ]);
 
     const firstLine = verRes.stdout.split(/\r?\n/)[0]?.trim() ?? null;
@@ -158,7 +166,7 @@ export async function probeFfmpeg(resourcesRoot?: string): Promise<FfmpegCapabil
     const { encoder, isLgplCompatibleChoice } = selectPreferredH264Encoder(verifiedEncoders);
     const supportsRnnoise = /\barnndn\b/.test(fltRes.stdout);
 
-    return {
+    const result: FfmpegCapabilities = {
       available: true,
       binaryPath,
       version: firstLine,
@@ -167,6 +175,8 @@ export async function probeFfmpeg(resourcesRoot?: string): Promise<FfmpegCapabil
       supportsRnnoise,
       isLgplCompatibleChoice,
     };
+    probeCache.set(binaryPath, result);
+    return result;
   } catch {
     return {
       available: false,
@@ -270,14 +280,15 @@ export function buildFaststartExportArgs(
 ): string[] {
   const limits = TIER_LIMITS[req.storageTier];
   const maxHeight = limits.maxHeight;
-  const targetFps = Math.min(req.fps ?? 30, limits.maxFps);
+  const rawFps = Number.isFinite(req.fps) && (req.fps ?? 0) > 0 ? Math.round(req.fps!) : 30;
+  const targetFps = Math.max(1, Math.min(rawFps, limits.maxFps));
   const videoBitrate = `${limits.targetVideoBitrateKbps}k`;
   const audioBitrate = `${limits.audioBitrateKbps}k`;
 
   const vfFilters: string[] = [];
   if (maxHeight !== null) {
-    // Clamp height to tier ceiling while preserving aspect ratio and ensuring even dimensions
-    vfFilters.push(`scale=-2:'min(${maxHeight},ih)'`);
+    // Clamp height to tier ceiling and force even output height/width (prevents H.264 crash on odd heights)
+    vfFilters.push(`scale=-2:'trunc(min(${maxHeight},ih)/2)*2'`);
   } else {
     vfFilters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
   }
@@ -291,6 +302,8 @@ export function buildFaststartExportArgs(
     req.inputPath,
     '-vf',
     vfFilters.join(','),
+    '-fps_mode',
+    'cfr',
     '-r',
     String(targetFps),
     '-c:v',
@@ -312,6 +325,8 @@ export function buildFaststartExportArgs(
   args.push(
     '-c:a',
     'aac',
+    '-ar',
+    '48000',
     '-b:a',
     audioBitrate,
     '-movflags',
@@ -322,12 +337,17 @@ export function buildFaststartExportArgs(
   return args;
 }
 
+const MAX_STDERR_CHARS = 64 * 1024;
+
 async function runFfmpeg(binaryPath: string, args: string[]): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(binaryPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(binaryPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
+      if (stderr.length > MAX_STDERR_CHARS) {
+        stderr = stderr.slice(-MAX_STDERR_CHARS);
+      }
     });
     child.on('error', reject);
     child.on('close', (code) => {
@@ -371,14 +391,19 @@ export async function exportFaststartMp4(
       : new Error('All available H.264 encoders failed during export');
   }
 
-  const info = await stat(outputPath);
-  const faststartVerified = await verifyMp4FaststartFile(outputPath);
+  const [info, mediaInfo, faststartVerified] = await Promise.all([
+    stat(outputPath),
+    probeMediaInfo(outputPath, resourcesRoot),
+    verifyMp4FaststartFile(outputPath),
+  ]);
 
   return {
     outputPath,
     encoderUsed,
     sizeBytes: info.size,
-    durationMs: 0,
+    durationMs: mediaInfo.durationMs,
+    width: mediaInfo.width,
+    height: mediaInfo.height,
     faststartVerified,
     elapsedMs: Date.now() - startedAt,
   };
@@ -407,11 +432,25 @@ export async function probeMediaInfo(
       stdio: ['ignore', 'ignore', 'pipe'],
     });
     let errText = '';
+    let settled = false;
+    const finish = (text: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(text);
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish(errText);
+    }, 15_000);
     child.stderr.on('data', (chunk: Buffer) => {
       errText += chunk.toString();
+      if (errText.length > MAX_STDERR_CHARS) {
+        errText = errText.slice(-MAX_STDERR_CHARS);
+      }
     });
-    child.on('error', () => resolve(''));
-    child.on('close', () => resolve(errText));
+    child.on('error', () => finish(''));
+    child.on('close', () => finish(errText));
   });
 
   let durationMs = 0;
@@ -421,7 +460,7 @@ export async function probeMediaInfo(
     const mins = Number(durMatch[2]);
     const secs = Number(durMatch[3]);
     const fracStr = (durMatch[4] ?? '0').padEnd(3, '0').slice(0, 3);
-    durationMs = Math.round(((hours * 3600 + mins * 60 + secs) * 1000) + Number(fracStr));
+    durationMs = Math.round((hours * 3600 + mins * 60 + secs) * 1000 + Number(fracStr));
   }
 
   let width = 1280;
@@ -436,9 +475,12 @@ export async function probeMediaInfo(
       width = Number(dimMatch[1]);
       height = Number(dimMatch[2]);
     }
-    const fpsMatch = /\b(\d+(?:\.\d+)?)\s*(?:fps|tbr)\b/.exec(videoLine);
-    if (fpsMatch) {
-      fps = Math.max(1, Math.round(Number(fpsMatch[1])));
+    // Prefer `fps` over `tbr` because WebM Matroska streams often report `1k tbr` (1000Hz timebase)
+    const explicitFps = /\b(\d+(?:\.\d+)?)\s*fps\b/.exec(videoLine);
+    const tbrMatch = /\b(\d+(?:\.\d+)?)\s*tbr\b/.exec(videoLine);
+    const parsedFps = explicitFps ? Number(explicitFps[1]) : tbrMatch ? Number(tbrMatch[1]) : 30;
+    if (Number.isFinite(parsedFps) && parsedFps >= 1 && parsedFps <= 120) {
+      fps = Math.round(parsedFps);
     }
   }
 
@@ -448,7 +490,7 @@ export async function probeMediaInfo(
 
 /**
  * Concatenates 1 or more crash-safe recording segments (produced across pause/resume cycles)
- * into a single master H.264/AAC faststart MP4 with PTS normalization to avoid A/V drift.
+ * into a single master H.264/AAC faststart MP4 with resolution, SAR, FPS, and audio normalization.
  */
 export async function concatenateSegmentsToMasterMp4(
   segmentPaths: readonly string[],
@@ -467,7 +509,11 @@ export async function concatenateSegmentsToMasterMp4(
   const segmentInfos = await Promise.all(
     segmentPaths.map((seg) => probeMediaInfo(seg, resourcesRoot))
   );
-  const allHaveAudio = segmentInfos.every((si) => si.hasAudio);
+  const anyHasAudio = segmentInfos.some((si) => si.hasAudio);
+  const primary = segmentInfos[0]!;
+  const targetWidth = Math.max(2, Math.trunc((primary.width || 1280) / 2) * 2);
+  const targetHeight = Math.max(2, Math.trunc((primary.height || 720) / 2) * 2);
+  const targetFps = Math.max(1, Math.min(60, primary.fps || 30));
 
   let filterScriptPath: string | null = null;
   if (segmentPaths.length > 1) {
@@ -475,16 +521,28 @@ export async function concatenateSegmentsToMasterMp4(
     const concatInputs: string[] = [];
 
     for (let i = 0; i < segmentPaths.length; i++) {
-      filterLines.push(`[${i}:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,setpts=PTS-STARTPTS[v${i}];`);
-      if (allHaveAudio) {
-        filterLines.push(`[${i}:a]asetpts=PTS-STARTPTS[a${i}];`);
+      const segInfo = segmentInfos[i]!;
+      // Normalize resolution, SAR, and CFR so pause/resume segments of different sizes never crash concat
+      filterLines.push(
+        `[${i}:v]scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease,pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${targetFps},setpts=PTS-STARTPTS[v${i}];`
+      );
+      if (anyHasAudio) {
+        if (segInfo.hasAudio) {
+          filterLines.push(
+            `[${i}:a]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a${i}];`
+          );
+        } else {
+          // Synthesize silence for a silent segment so audio in all other segments is preserved
+          const durSec = Math.max(0.05, (segInfo.durationMs || 500) / 1000).toFixed(3);
+          filterLines.push(`anullsrc=r=48000:cl=stereo:d=${durSec}[a${i}];`);
+        }
         concatInputs.push(`[v${i}][a${i}]`);
       } else {
         concatInputs.push(`[v${i}]`);
       }
     }
 
-    if (allHaveAudio) {
+    if (anyHasAudio) {
       filterLines.push(`${concatInputs.join('')}concat=n=${segmentPaths.length}:v=1:a=1[vout][aout]`);
     } else {
       filterLines.push(`${concatInputs.join('')}concat=n=${segmentPaths.length}:v=1:a=0[vout]`);
@@ -510,22 +568,22 @@ export async function concatenateSegmentsToMasterMp4(
 
         if (filterScriptPath) {
           args.push('-filter_complex_script', filterScriptPath, '-map', '[vout]');
-          if (allHaveAudio) {
+          if (anyHasAudio) {
             args.push('-map', '[aout]');
           }
         } else {
-          args.push('-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2');
+          args.push('-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1');
         }
 
-        args.push('-c:v', candidate, '-pix_fmt', 'yuv420p');
+        args.push('-fps_mode', 'cfr', '-r', String(targetFps), '-c:v', candidate, '-pix_fmt', 'yuv420p');
         if (candidate === 'libx264') {
           args.push('-preset', 'veryfast', '-crf', '20');
         } else {
           args.push('-b:v', '6000k');
         }
 
-        if (allHaveAudio) {
-          args.push('-c:a', 'aac', '-b:a', '160k');
+        if (anyHasAudio) {
+          args.push('-c:a', 'aac', '-ar', '48000', '-b:a', '160k');
         } else {
           args.push('-an');
         }

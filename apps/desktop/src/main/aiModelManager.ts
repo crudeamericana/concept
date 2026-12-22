@@ -1,7 +1,9 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createWriteStream, existsSync } from 'node:fs';
-import { mkdir, rename, rm, stat } from 'node:fs/promises';
+import { mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import {
   AI_MODEL_CATALOG,
   type AiModelCatalogEntry,
@@ -69,6 +71,13 @@ export class AiModelManager {
     }
   }
 
+  abortAllDownloads(): void {
+    for (const controller of this.activeDownloads.values()) {
+      controller.abort();
+    }
+    this.activeDownloads.clear();
+  }
+
   async downloadModel(
     modelId: string,
     onProgress?: (event: AiModelDownloadProgress) => void
@@ -84,7 +93,7 @@ export class AiModelManager {
 
     await mkdir(this.modelsRoot, { recursive: true });
     const finalPath = path.join(this.modelsRoot, entry.filename);
-    const partPath = `${finalPath}.part`;
+    const partPath = `${finalPath}.${randomBytes(4).toString('hex')}.part`;
 
     const controller = new AbortController();
     this.activeDownloads.set(modelId, controller);
@@ -108,50 +117,61 @@ export class AiModelManager {
       });
 
       if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
         throw new Error(`Model download failed (${res.status} ${res.statusText})`);
       }
 
+      const contentEncoding = res.headers.get('content-encoding');
       const contentLen = Number(res.headers.get('content-length'));
-      const totalBytes = Number.isFinite(contentLen) && contentLen > 0 ? contentLen : entry.approxSizeBytes;
+      const expectedExactBytes =
+        !contentEncoding && Number.isFinite(contentLen) && contentLen > 0 ? contentLen : null;
+      const totalBytes = expectedExactBytes ?? entry.approxSizeBytes;
       const hash = createHash('sha256');
       let downloadedBytes = 0;
+      let lastEmitAt = 0;
 
-      const out = createWriteStream(partPath);
-      try {
-        if (res.body) {
-          const reader = res.body.getReader();
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value && value.byteLength > 0) {
-              hash.update(value);
-              downloadedBytes += value.byteLength;
-              if (!out.write(Buffer.from(value))) {
-                await new Promise<void>((resolve) => out.once('drain', resolve));
+      if (res.body) {
+        const meter = new Transform({
+          transform(chunk: Buffer, _encoding, callback) {
+            if (chunk.byteLength > 0) {
+              hash.update(chunk);
+              downloadedBytes += chunk.byteLength;
+              const now = Date.now();
+              if (now - lastEmitAt >= 100) {
+                lastEmitAt = now;
+                const denom = Math.max(totalBytes, downloadedBytes);
+                emit({
+                  stage: 'downloading',
+                  downloadedBytes,
+                  totalBytes: denom,
+                  percent: Math.min(98, Math.round((downloadedBytes / denom) * 100)),
+                });
               }
-              emit({
-                stage: 'downloading',
-                downloadedBytes,
-                totalBytes: Math.max(totalBytes, downloadedBytes),
-                percent: Math.min(98, Math.round((downloadedBytes / Math.max(totalBytes, downloadedBytes)) * 100)),
-              });
             }
-          }
-        } else {
-          const buf = new Uint8Array(await res.arrayBuffer());
-          hash.update(buf);
-          downloadedBytes = buf.byteLength;
-          out.write(Buffer.from(buf));
-        }
-
-        await new Promise<void>((resolve, reject) => {
-          out.end(() => resolve());
-          out.on('error', reject);
+            callback(null, chunk);
+          },
         });
-      } catch (err) {
-        out.destroy();
-        await rm(partPath, { force: true });
-        throw err;
+
+        await pipeline(
+          Readable.fromWeb(res.body as unknown as import('node:stream/web').ReadableStream),
+          meter,
+          createWriteStream(partPath),
+          { signal: controller.signal }
+        );
+      } else {
+        const buf = new Uint8Array(await res.arrayBuffer());
+        hash.update(buf);
+        downloadedBytes = buf.byteLength;
+        await writeFile(partPath, buf);
+      }
+
+      if (downloadedBytes <= 0) {
+        throw new Error(`Downloaded model file for ${entry.id} was empty`);
+      }
+      if (expectedExactBytes !== null && downloadedBytes !== expectedExactBytes) {
+        throw new Error(
+          `Incomplete download for ${entry.id}: expected ${expectedExactBytes} bytes, got ${downloadedBytes}`
+        );
       }
 
       emit({
@@ -197,7 +217,8 @@ export class AiModelManager {
       };
     } catch (err) {
       await rm(partPath, { force: true }).catch(() => undefined);
-      const isAbort = err instanceof Error && err.name === 'AbortError';
+      const isAbort =
+        controller.signal.aborted || (err instanceof Error && err.name === 'AbortError');
       emit({
         stage: isAbort ? 'canceled' : 'error',
         downloadedBytes: 0,
@@ -211,7 +232,9 @@ export class AiModelManager {
       });
       throw err;
     } finally {
-      this.activeDownloads.delete(modelId);
+      if (this.activeDownloads.get(modelId) === controller) {
+        this.activeDownloads.delete(modelId);
+      }
     }
   }
 

@@ -3,32 +3,46 @@ import { injectOgMeta } from '../src/og.js';
 interface PagesContext {
   request: Request;
   params: { id?: string };
+  next: () => Promise<Response>;
   env: {
     API_BASE_URL?: string;
     ASSETS: { fetch: (request: Request) => Promise<Response> };
   };
 }
 
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{8,16}$/;
+
 export async function onRequestGet(context: PagesContext): Promise<Response> {
   const id = context.params.id;
+  // Pass root static files like /favicon.svg or /robots.txt straight through to Pages static assets
+  if (!id || !VIDEO_ID_RE.test(id)) {
+    return context.next();
+  }
+
   const assetUrl = new URL('/index.html', context.request.url);
   const baseResponse = await context.env.ASSETS.fetch(new Request(assetUrl.toString()));
 
   const headers = new Headers(baseResponse.headers);
+  headers.delete('content-length');
+  headers.delete('content-encoding');
+  headers.delete('etag');
+  headers.set('Cache-Control', 'private, no-cache');
   headers.set('X-Robots-Tag', 'noindex, nofollow');
   headers.set(
     'Content-Security-Policy',
-    "default-src 'self'; media-src https: blob:; img-src 'self' https: data: blob:; connect-src 'self' https:; frame-ancestors 'self'"
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; media-src 'self' https: blob:; img-src 'self' https: data: blob:; connect-src 'self' https:; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'self'"
   );
 
-  if (!id || !context.env.API_BASE_URL) {
+  if (!context.env.API_BASE_URL) {
     return new Response(baseResponse.body, { status: baseResponse.status, headers });
   }
 
   let html = await baseResponse.text();
   try {
-    const apiBase = context.env.API_BASE_URL.replace(/\/$/, '');
-    const metaRes = await fetch(`${apiBase}/api/v1/videos/${encodeURIComponent(id)}`);
+    const apiBase = context.env.API_BASE_URL.replace(/\/+$/, '');
+    const metaRes = await fetch(`${apiBase}/api/v1/videos/${encodeURIComponent(id)}`, {
+      signal: AbortSignal.timeout(3000),
+    });
     if (metaRes.ok) {
       const video = (await metaRes.json()) as {
         title?: string;
@@ -36,6 +50,7 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
         status?: string;
       };
       if (video.title) {
+        const canonicalUrl = `${new URL(context.request.url).origin}/${encodeURIComponent(id)}`;
         html = injectOgMeta(html, {
           title: video.title,
           description:
@@ -43,12 +58,14 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
               ? 'This free-tier recording has expired.'
               : 'Watch and comment on this recording — no account required.',
           thumbnailUrl: video.thumbnailUrl ?? null,
-          url: context.request.url,
+          url: canonicalUrl,
         });
       }
+    } else {
+      await metaRes.body?.cancel();
     }
   } catch {
-    // Gracefully fall back to static HTML shell if metadata fetch fails
+    // Gracefully fall back to static HTML shell if metadata fetch fails or times out
   }
 
   return new Response(html, { status: baseResponse.status, headers });

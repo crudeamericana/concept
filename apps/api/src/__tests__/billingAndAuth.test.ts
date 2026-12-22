@@ -71,25 +71,34 @@ function createBillingTestEnv() {
             });
           } else if (sql.startsWith('UPDATE magic_links SET used_at')) {
             const ml = magicLinks.get(String(args[1]));
-            if (ml) ml.used_at = Number(args[0]);
-          } else if (sql.startsWith('INSERT INTO users')) {
-            const row: UserRow = {
-              id: String(args[0]),
-              email: String(args[1]),
-              plan: 'free',
-              stripe_customer_id: null,
-              stripe_subscription_id: null,
-              storage_used_bytes: 0,
-              plan_expires_at: null,
-              created_at: Number(args[2]),
-            };
-            users.set(row.id, row);
+            if (!ml || ml.used_at !== null || ml.expires_at <= Number(args[2])) {
+              return { success: true, meta: { changes: 0 } };
+            }
+            ml.used_at = Number(args[0]);
+          } else if (sql.startsWith('INSERT INTO users') || sql.startsWith('INSERT OR IGNORE INTO users')) {
+            const email = String(args[1]);
+            const exists = [...users.values()].some((u) => u.email === email);
+            if (!exists) {
+              const row: UserRow = {
+                id: String(args[0]),
+                email,
+                plan: 'free',
+                stripe_customer_id: null,
+                stripe_subscription_id: null,
+                storage_used_bytes: 0,
+                plan_expires_at: null,
+                created_at: Number(args[2]),
+              };
+              users.set(row.id, row);
+            }
           } else if (sql.startsWith('INSERT INTO sessions')) {
             sessions.set(String(args[0]), {
               token_hash: String(args[0]),
               user_id: String(args[1]),
               expires_at: Number(args[2]),
             });
+          } else if (sql.startsWith('DELETE FROM sessions')) {
+            sessions.delete(String(args[0]));
           } else if (sql.includes("SET plan = 'paid', stripe_customer_id")) {
             const u = users.get(String(args[2]));
             if (u) {
@@ -100,12 +109,15 @@ function createBillingTestEnv() {
             }
           } else if (sql.includes("SET plan = 'grace'")) {
             const graceEnd = Number(args[0]);
-            const custId = args[1] as string | null;
-            const subId = args[2] as string | null;
+            const arg1 = args[1] as string | null;
+            const arg2 = args[2] as string | null;
             for (const u of users.values()) {
-              if ((custId && u.stripe_customer_id === custId) || (subId && u.stripe_subscription_id === subId)) {
+              const matched =
+                (arg1 && (u.stripe_subscription_id === arg1 || u.stripe_customer_id === arg1)) ||
+                (arg2 && (u.stripe_subscription_id === arg2 || (!u.stripe_subscription_id && u.stripe_customer_id === arg2)));
+              if (matched) {
                 u.plan = 'grace';
-                u.plan_expires_at = graceEnd;
+                u.plan_expires_at = u.plan_expires_at ?? graceEnd;
               }
             }
           } else if (sql.includes('storage_used_bytes = storage_used_bytes + ?')) {
@@ -134,17 +146,9 @@ function createBillingTestEnv() {
               created_at: Number(sql.includes("'byo'") ? args[11] : args[14]),
             };
             videos.set(row.id, row);
-          } else if (sql.includes("SET status = 'active'")) {
-            const v = videos.get(String(args[3]));
-            if (v) {
-              v.status = 'active';
-              v.size_bytes = Number(args[0]);
-              v.thumbnail_url = (args[1] as string | null) ?? null;
-              v.transcript_url = (args[2] as string | null) ?? null;
-            }
           } else if (sql.includes("storage_tier = 'byo'")) {
             const v = videos.get(String(args[8]));
-            if (v) {
+            if (v && v.storage_tier === String(args[9])) {
               v.title = String(args[0]);
               v.duration_ms = Number(args[1]);
               v.width = Number(args[2]);
@@ -157,9 +161,18 @@ function createBillingTestEnv() {
               v.transcript_url = (args[7] as string | null) ?? null;
               v.status = 'active';
               v.expires_at = null;
+            } else {
+              return { success: true, meta: { changes: 0 } };
             }
+          } else if (sql.includes("SET status = 'active'")) {
+            const v = videos.get(String(args[3]));
+            if (!v || v.status !== 'uploading') return { success: true, meta: { changes: 0 } };
+            v.status = 'active';
+            v.size_bytes = Number(args[0]);
+            v.thumbnail_url = (args[1] as string | null) ?? null;
+            v.transcript_url = (args[2] as string | null) ?? null;
           }
-          return { success: true };
+          return { success: true, meta: { changes: 1 } };
         },
       };
       return stmt;
@@ -391,4 +404,69 @@ describe('Phase 5: Magic-link auth, Paid 2K hosting, 30-day grace, and Paid -> B
     ).json()) as UserAccountInfo;
     expect(meAfterMigrate.storageUsedBytes).toBe(0);
   });
+
+  it('refuses magic-link without leaking devToken when email delivery is unconfigured, and revokes sessions on logout', async () => {
+    const app = createApp();
+    const { env } = createBillingTestEnv();
+
+    // Remove ALLOW_DEV_MAGIC_LINK and RESEND_API_KEY -> fail closed with 503 and no devToken
+    const prodLikeEnv: WorkerEnv = {
+      ...env,
+      ALLOW_DEV_MAGIC_LINK: undefined,
+      RESEND_API_KEY: undefined,
+    };
+    const closedRes = await app.request(
+      'http://api.test/api/v1/auth/magic-link',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'nobody@example.com' }),
+      },
+      prodLikeEnv
+    );
+    expect(closedRes.status).toBe(503);
+    const closedBody = (await closedRes.json()) as Record<string, unknown>;
+    expect(closedBody.devToken).toBeUndefined();
+
+    // Sign in under dev mode, then revoke via /api/v1/auth/logout
+    const reqRes = await app.request(
+      'http://api.test/api/v1/auth/magic-link',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'logout@example.com' }),
+      },
+      env
+    );
+    const { devToken } = (await reqRes.json()) as { devToken: string };
+    const verRes = await app.request(
+      'http://api.test/api/v1/auth/verify',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: devToken }),
+      },
+      env
+    );
+    const { sessionToken } = (await verRes.json()) as { sessionToken: string };
+
+    const logoutRes = await app.request(
+      'http://api.test/api/v1/auth/logout',
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${sessionToken}` },
+      },
+      env
+    );
+    expect(logoutRes.status).toBe(200);
+
+    // Revoked token must now return 401 on /api/v1/auth/me
+    const meAfterLogout = await app.request(
+      'http://api.test/api/v1/auth/me',
+      { headers: { authorization: `Bearer ${sessionToken}` } },
+      env
+    );
+    expect(meAfterLogout.status).toBe(401);
+  });
 });
+

@@ -48,6 +48,29 @@ export function redactByoConfig(config: ByoConfigInput | null): ByoPublicConfig 
   };
 }
 
+const ENC_PREFIX = Buffer.from('enc:v1:', 'utf8');
+const PLAIN_PREFIX = Buffer.from('plain:v1:', 'utf8');
+
+function normalizeApiBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('API Base URL must be a valid https:// URL (or http://localhost for local dev).');
+  }
+
+  const isLocalhost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocalhost)) {
+    throw new Error('API Base URL must use https:// (http:// is only allowed for localhost).');
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('API Base URL must not include credentials, query strings, or fragments.');
+  }
+
+  return parsed.toString().replace(/\/+$/, '');
+}
+
 /**
  * Manages OS-keychain-encrypted local secrets (via Electron safeStorage):
  * - 256-bit anonymous device secret (for free-tier delete/restore without an account)
@@ -60,6 +83,7 @@ export class DeviceAuthStore {
   private readonly sessionFilePath: string;
   private readonly settingsFilePath: string;
   private cachedDeviceHash: string | null = null;
+  private deviceHashPromise: Promise<string> | null = null;
 
   constructor(
     private readonly userDataDir: string,
@@ -74,9 +98,9 @@ export class DeviceAuthStore {
   private async writeEncryptedString(filePath: string, plainText: string): Promise<void> {
     await mkdir(this.userDataDir, { recursive: true });
     const data = this.safeStorage?.isEncryptionAvailable()
-      ? this.safeStorage.encryptString(plainText)
-      : Buffer.from(plainText, 'utf8');
-    await writeFile(filePath, data);
+      ? Buffer.concat([ENC_PREFIX, this.safeStorage.encryptString(plainText)])
+      : Buffer.concat([PLAIN_PREFIX, Buffer.from(plainText, 'utf8')]);
+    await writeFile(filePath, data, { mode: 0o600 });
     await chmod(filePath, 0o600).catch(() => undefined);
   }
 
@@ -84,14 +108,38 @@ export class DeviceAuthStore {
     try {
       const raw = await readFile(filePath);
       if (raw.length === 0) return null;
+
+      if (raw.subarray(0, ENC_PREFIX.length).equals(ENC_PREFIX)) {
+        if (!this.safeStorage?.isEncryptionAvailable()) {
+          // Never interpret encrypted ciphertext bytes as plaintext when OS keychain is locked/unavailable
+          return null;
+        }
+        try {
+          return this.safeStorage.decryptString(raw.subarray(ENC_PREFIX.length));
+        } catch {
+          return null;
+        }
+      }
+
+      if (raw.subarray(0, PLAIN_PREFIX.length).equals(PLAIN_PREFIX)) {
+        return raw.subarray(PLAIN_PREFIX.length).toString('utf8').trim();
+      }
+
+      // Legacy unprefixed file compatibility
       if (this.safeStorage?.isEncryptionAvailable()) {
         try {
           return this.safeStorage.decryptString(raw);
         } catch {
-          return raw.toString('utf8').trim();
+          // Fall through only if the legacy file looks like printable UTF-8 (not binary ciphertext)
+          const text = raw.toString('utf8').trim();
+          if (/^[\x20-\x7E\r\n\t]+$/.test(text)) {
+            return text;
+          }
+          return null;
         }
       }
-      return raw.toString('utf8').trim();
+      const text = raw.toString('utf8').trim();
+      return /^[\x20-\x7E\r\n\t]+$/.test(text) ? text : null;
     } catch {
       return null;
     }
@@ -99,15 +147,24 @@ export class DeviceAuthStore {
 
   async getDeviceHash(): Promise<string> {
     if (this.cachedDeviceHash) return this.cachedDeviceHash;
+    if (this.deviceHashPromise) return this.deviceHashPromise;
 
-    let secretHex = await this.readEncryptedString(this.secretFilePath);
-    if (!secretHex || secretHex.length < 32) {
-      secretHex = randomBytes(32).toString('hex');
-      await this.writeEncryptedString(this.secretFilePath, secretHex);
+    this.deviceHashPromise = (async () => {
+      let secretHex = await this.readEncryptedString(this.secretFilePath);
+      if (!secretHex || !/^[a-f0-9]{64}$/i.test(secretHex)) {
+        secretHex = randomBytes(32).toString('hex');
+        await this.writeEncryptedString(this.secretFilePath, secretHex);
+      }
+
+      this.cachedDeviceHash = createHash('sha256').update(secretHex).digest('hex');
+      return this.cachedDeviceHash;
+    })();
+
+    try {
+      return await this.deviceHashPromise;
+    } finally {
+      this.deviceHashPromise = null;
     }
-
-    this.cachedDeviceHash = createHash('sha256').update(secretHex).digest('hex');
-    return this.cachedDeviceHash;
   }
 
   // --- BYO Credentials (strictly local OS keychain) ---
@@ -157,20 +214,22 @@ export class DeviceAuthStore {
   async getSettings(): Promise<DesktopSettings> {
     try {
       const raw = JSON.parse(await readFile(this.settingsFilePath, 'utf8')) as Partial<DesktopSettings>;
-      return {
-        apiBaseUrl: raw.apiBaseUrl?.trim() || DEFAULT_API_BASE_URL,
-      };
+      if (raw.apiBaseUrl?.trim()) {
+        return { apiBaseUrl: normalizeApiBaseUrl(raw.apiBaseUrl) };
+      }
+      return { apiBaseUrl: DEFAULT_API_BASE_URL.replace(/\/+$/, '') };
     } catch {
-      return { apiBaseUrl: DEFAULT_API_BASE_URL };
+      return { apiBaseUrl: DEFAULT_API_BASE_URL.replace(/\/+$/, '') };
     }
   }
 
   async updateSettings(patch: Partial<DesktopSettings>): Promise<DesktopSettings> {
     const current = await this.getSettings();
     const next: DesktopSettings = {
-      apiBaseUrl: patch.apiBaseUrl?.trim()
-        ? patch.apiBaseUrl.trim().replace(/\/$/, '')
-        : current.apiBaseUrl,
+      apiBaseUrl:
+        patch.apiBaseUrl !== undefined
+          ? normalizeApiBaseUrl(patch.apiBaseUrl)
+          : current.apiBaseUrl,
     };
     await mkdir(this.userDataDir, { recursive: true });
     await writeFile(this.settingsFilePath, JSON.stringify(next, null, 2), 'utf8');

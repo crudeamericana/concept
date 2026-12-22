@@ -69,7 +69,10 @@ export const ByoConfigInputSchema = z.object({
     .trim()
     .min(3)
     .max(63)
-    .regex(/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/, 'Invalid S3/R2 bucket name'),
+    .regex(/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/, 'Invalid S3/R2 bucket name')
+    .refine((v) => !v.includes('..') && !/^\d{1,3}(\.\d{1,3}){3}$/.test(v), {
+      message: 'Bucket name cannot contain consecutive dots or be formatted as an IP address',
+    }),
   region: z.string().trim().min(1).max(64).default('auto'),
   accessKeyId: z.string().trim().min(4).max(128),
   secretAccessKey: z.string().trim().min(8).max(256),
@@ -79,6 +82,7 @@ export const ByoConfigInputSchema = z.object({
     .trim()
     .max(64)
     .regex(/^[A-Za-z0-9/_-]*$/, 'Key prefix may only contain letters, numbers, /, _, -')
+    .transform((v) => v.replace(/^\/+|\/+$/g, '').replace(/\/{2,}/g, '/'))
     .default('yarn'),
 });
 

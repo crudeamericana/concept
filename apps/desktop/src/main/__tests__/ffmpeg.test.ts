@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import {
   buildFaststartExportArgs,
+  concatenateSegmentsToMasterMp4,
   exportFaststartMp4,
   probeFfmpeg,
   selectPreferredH264Encoder,
@@ -46,7 +47,7 @@ describe('Spike C: FFmpeg encoder selection & faststart verification', () => {
       'h264_videotoolbox',
       '/tmp/out.mp4'
     );
-    expect(freeArgs).toContain("scale=-2:'min(1080,ih)'");
+    expect(freeArgs).toContain("scale=-2:'trunc(min(1080,ih)/2)*2'");
     expect(freeArgs).toContain('30'); // clamped to free maxFps
     expect(freeArgs).toContain('+faststart');
 
@@ -55,7 +56,7 @@ describe('Spike C: FFmpeg encoder selection & faststart verification', () => {
       'h264_nvenc',
       '/tmp/out-paid.mp4'
     );
-    expect(paidArgs).toContain("scale=-2:'min(1440,ih)'");
+    expect(paidArgs).toContain("scale=-2:'trunc(min(1440,ih)/2)*2'");
     expect(paidArgs).toContain('60');
   });
 
@@ -116,8 +117,66 @@ describe('Spike C: FFmpeg encoder selection & faststart verification', () => {
       expect(result.faststartVerified).toBe(true);
       expect(result.sizeBytes).toBeGreaterThan(1000);
       expect(result.encoderUsed).toBe(caps.preferredH264Encoder);
+      expect(result.width).toBe(1280);
+      expect(result.height).toBe(720);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles odd-height custom region exports and mixed-resolution/mixed-audio pause-resume concatenation', async () => {
+    const caps = await probeFfmpeg();
+    if (!caps.available || !caps.binaryPath || !caps.preferredH264Encoder) {
+      return;
+    }
+
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'yarn-ffmpeg-edge-'));
+    try {
+      // 1. Odd-height input (640x361) using VP8/WebM (supports odd dimensions like MediaRecorder custom regions)
+      const oddInput = path.join(tmpDir, 'odd.webm');
+      const oddOutput = path.join(tmpDir, 'odd-export.mp4');
+      await execFileAsync(caps.binaryPath, [
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'testsrc=duration=1:size=640x361:rate=30',
+        '-c:v', 'libvpx', '-b:v', '400k',
+        oddInput,
+      ]);
+      const oddRes = await exportFaststartMp4({
+        inputPath: oddInput,
+        outputPath: oddOutput,
+        storageTier: 'free',
+      });
+      expect(oddRes.faststartVerified).toBe(true);
+      expect(oddRes.height! % 2).toBe(0);
+      expect(oddRes.width! % 2).toBe(0);
+
+      // 2. Mixed-resolution (640x360 with audio + 320x240 silent) pause/resume concatenation
+      const seg0 = path.join(tmpDir, 'seg0.mkv');
+      const seg1 = path.join(tmpDir, 'seg1.mkv');
+      const merged = path.join(tmpDir, 'merged.mp4');
+      await execFileAsync(caps.binaryPath, [
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'testsrc=duration=1:size=640x360:rate=30',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+        '-c:v', caps.preferredH264Encoder, '-c:a', 'aac',
+        seg0,
+      ]);
+      await execFileAsync(caps.binaryPath, [
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'testsrc2=duration=1:size=320x240:rate=30',
+        '-c:v', caps.preferredH264Encoder, '-an',
+        seg1,
+      ]);
+
+      const concatRes = await concatenateSegmentsToMasterMp4([seg0, seg1], merged);
+      expect(concatRes.faststartVerified).toBe(true);
+      expect(concatRes.info.hasAudio).toBe(true);
+      expect(concatRes.info.width).toBe(640);
+      expect(concatRes.info.height).toBe(360);
+      expect(concatRes.info.durationMs).toBeGreaterThanOrEqual(1700);
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
 });
+

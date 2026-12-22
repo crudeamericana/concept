@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BYO_PROVIDER_PRESETS,
   BYO_RECOMMENDED_CORS_JSON,
@@ -11,6 +11,11 @@ import {
 
 interface StorageBillingViewProps {
   onStatusChanged: () => Promise<void>;
+}
+
+interface NoticeMessage {
+  kind: 'ok' | 'error';
+  text: string;
 }
 
 function formatGb(bytes: number): string {
@@ -33,10 +38,13 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
   const [secretAccessKey, setSecretAccessKey] = useState('');
   const [publicBaseUrl, setPublicBaseUrl] = useState('');
   const [keyPrefix, setKeyPrefix] = useState('yarn');
-  const [byoBusy, setByoBusy] = useState(false);
-  const [byoMessage, setByoMessage] = useState<string | null>(null);
+  const [byoSaving, setByoSaving] = useState(false);
+  const [byoTesting, setByoTesting] = useState(false);
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [byoMessage, setByoMessage] = useState<NoticeMessage | null>(null);
   const [testResult, setTestResult] = useState<ByoConnectionTestResult | null>(null);
   const [copiedCors, setCopiedCors] = useState(false);
+  const confirmTimerRef = useRef<number | null>(null);
 
   // Account & Paid Hosting ($10/mo) state
   const [account, setAccount] = useState<UserAccountInfo | null>(null);
@@ -44,7 +52,8 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
   const [magicToken, setMagicToken] = useState('');
   const [magicSent, setMagicSent] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
-  const [authMessage, setAuthMessage] = useState<string | null>(null);
+  const [billingBusy, setBillingBusy] = useState(false);
+  const [authMessage, setAuthMessage] = useState<NoticeMessage | null>(null);
 
   const refresh = useCallback(async () => {
     if (!api) return;
@@ -63,10 +72,14 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
 
   useEffect(() => {
     void refresh();
+    return () => {
+      if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+    };
   }, [refresh]);
 
   const activePreset =
     BYO_PROVIDER_PRESETS.find((p) => p.id === provider) ?? BYO_PROVIDER_PRESETS[0]!;
+  const byoBusy = byoSaving || byoTesting;
 
   function buildFormInput(): ByoConfigInput {
     return {
@@ -83,25 +96,25 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
 
   async function handleSaveByo(e: React.FormEvent) {
     e.preventDefault();
-    if (!api) return;
-    setByoBusy(true);
+    if (!api || byoBusy) return;
+    setByoSaving(true);
     setByoMessage(null);
     try {
       const saved = await api.saveByoConfig(buildFormInput());
       setByoPublic(saved);
       setSecretAccessKey('');
-      setByoMessage('BYO credentials encrypted and saved in your OS Keychain.');
+      setByoMessage({ kind: 'ok', text: 'BYO credentials encrypted and saved in your OS Keychain.' });
       await onStatusChanged();
     } catch (err) {
-      setByoMessage(err instanceof Error ? err.message : String(err));
+      setByoMessage({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
     } finally {
-      setByoBusy(false);
+      setByoSaving(false);
     }
   }
 
   async function handleTestByo() {
-    if (!api) return;
-    setByoBusy(true);
+    if (!api || byoBusy) return;
+    setByoTesting(true);
     setTestResult(null);
     setByoMessage(null);
     try {
@@ -109,15 +122,39 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
       const res = await api.testByoConnection(hasInlineSecrets ? buildFormInput() : undefined);
       setTestResult(res);
     } catch (err) {
-      setByoMessage(err instanceof Error ? err.message : String(err));
+      setByoMessage({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
     } finally {
-      setByoBusy(false);
+      setByoTesting(false);
+    }
+  }
+
+  async function handleDisconnectByo() {
+    if (!api || byoBusy) return;
+    setConfirmDisconnect(false);
+    setByoSaving(true);
+    try {
+      const cleared = await api.clearByoConfig();
+      setByoPublic(cleared);
+      setEndpointUrl('');
+      setBucketName('');
+      setRegion(activePreset.defaultRegion);
+      setAccessKeyId('');
+      setSecretAccessKey('');
+      setPublicBaseUrl('');
+      setKeyPrefix('yarn');
+      setTestResult(null);
+      setByoMessage({ kind: 'ok', text: 'BYO credentials removed from OS Keychain.' });
+      await onStatusChanged();
+    } catch (err) {
+      setByoMessage({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setByoSaving(false);
     }
   }
 
   async function handleRequestMagicLink(e: React.FormEvent) {
     e.preventDefault();
-    if (!api) return;
+    if (!api || authBusy) return;
     setAuthBusy(true);
     setAuthMessage(null);
     try {
@@ -125,12 +162,18 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
       setMagicSent(true);
       if (res.devToken) {
         setMagicToken(res.devToken);
-        setAuthMessage('Dev mode: verification code auto-filled below. Click Verify & Sign In.');
+        setAuthMessage({
+          kind: 'ok',
+          text: 'Dev mode: verification code auto-filled below. Click Verify & Sign In.',
+        });
       } else {
-        setAuthMessage('Check your email for your one-time sign-in code.');
+        setAuthMessage({
+          kind: 'ok',
+          text: 'Check your email for your one-time sign-in code.',
+        });
       }
     } catch (err) {
-      setAuthMessage(err instanceof Error ? err.message : String(err));
+      setAuthMessage({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
     } finally {
       setAuthBusy(false);
     }
@@ -138,7 +181,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
 
   async function handleVerifyMagicLink(e: React.FormEvent) {
     e.preventDefault();
-    if (!api) return;
+    if (!api || authBusy) return;
     setAuthBusy(true);
     setAuthMessage(null);
     try {
@@ -146,10 +189,10 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
       setAccount(user);
       setMagicToken('');
       setMagicSent(false);
-      setAuthMessage(`Signed in as ${user.email}.`);
+      setAuthMessage({ kind: 'ok', text: `Signed in as ${user.email}.` });
       await onStatusChanged();
     } catch (err) {
-      setAuthMessage(err instanceof Error ? err.message : String(err));
+      setAuthMessage({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
     } finally {
       setAuthBusy(false);
     }
@@ -158,7 +201,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       {/* Tier Comparison Strip */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
         <div style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 14, background: 'var(--bg-surface)' }}>
           <div style={{ fontSize: 12, color: 'var(--ink-secondary)', fontWeight: 700 }}>FREE HOSTED · $0</div>
           <div style={{ fontSize: 15, fontWeight: 700, marginTop: 4 }}>Instant 45-day Links</div>
@@ -183,8 +226,8 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
       </div>
 
       {/* Section 1: BYO Storage Wizard */}
-      <section style={{ border: '1px solid var(--border)', borderRadius: 12, padding: 18, background: 'var(--bg-surface)' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+      <section className="yarn-panel" style={{ padding: 18 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 10, flexWrap: 'wrap' }}>
           <div>
             <h2 style={{ margin: 0, fontSize: 17 }}>BYO Storage (Own Cloudflare R2 / S3 / B2)</h2>
             <p style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--ink-secondary)' }}>
@@ -193,7 +236,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
             </p>
           </div>
           {byoPublic?.configured && (
-            <span style={{ fontSize: 12, padding: '4px 10px', borderRadius: 999, background: '#dcfce7', color: 'var(--success)', fontWeight: 600 }}>
+            <span style={{ fontSize: 12, padding: '4px 10px', borderRadius: 999, background: 'var(--success-soft)', border: '1px solid var(--success-border)', color: 'var(--success)', fontWeight: 600 }}>
               Connected ({byoPublic.bucketName} · {byoPublic.accessKeyIdPreview})
             </span>
           )}
@@ -226,69 +269,71 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
 
         <p style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 0 }}>{activePreset.notes}</p>
 
-        <form onSubmit={(e) => void handleSaveByo(e)} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, fontSize: 13 }}>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <form onSubmit={(e) => void handleSaveByo(e)} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10, fontSize: 13 }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
             <span>S3 Endpoint URL (HTTPS)</span>
             <input
               required
+              type="url"
               value={endpointUrl}
               onChange={(e) => setEndpointUrl(e.target.value)}
               placeholder={activePreset.endpointPlaceholder}
-              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
+              style={{ width: '100%', minWidth: 0, padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
             />
           </label>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
             <span>Public Base URL (HTTPS)</span>
             <input
               required
+              type="url"
               value={publicBaseUrl}
               onChange={(e) => setPublicBaseUrl(e.target.value)}
               placeholder={activePreset.publicBaseUrlPlaceholder}
-              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
+              style={{ width: '100%', minWidth: 0, padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
             />
           </label>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
             <span>Bucket Name</span>
             <input
               required
               value={bucketName}
               onChange={(e) => setBucketName(e.target.value)}
               placeholder="my-yarn-videos"
-              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
+              style={{ width: '100%', minWidth: 0, padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
             />
           </label>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 8, minWidth: 0 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span>Region</span>
               <input
                 required
                 value={region}
                 onChange={(e) => setRegion(e.target.value)}
                 placeholder="auto"
-                style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
+                style={{ width: '100%', minWidth: 0, padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
               />
             </label>
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span>Key Prefix</span>
               <input
                 value={keyPrefix}
                 onChange={(e) => setKeyPrefix(e.target.value)}
                 placeholder="yarn"
-                style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
+                style={{ width: '100%', minWidth: 0, padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
               />
             </label>
           </div>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
             <span>Access Key ID</span>
             <input
               required
               value={accessKeyId}
               onChange={(e) => setAccessKeyId(e.target.value)}
               placeholder={byoPublic?.configured ? byoPublic.accessKeyIdPreview : 'Access key ID'}
-              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
+              style={{ width: '100%', minWidth: 0, padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
             />
           </label>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
             <span>Secret Access Key</span>
             <input
               required
@@ -296,7 +341,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
               value={secretAccessKey}
               onChange={(e) => setSecretAccessKey(e.target.value)}
               placeholder={byoPublic?.hasSecretKey ? '•••••••• (enter to update)' : 'Secret access key'}
-              style={{ padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
+              style={{ width: '100%', minWidth: 0, padding: '7px 10px', borderRadius: 6, border: '1px solid var(--border-strong)' }}
             />
           </label>
 
@@ -308,13 +353,13 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                 padding: '8px 14px',
                 borderRadius: 8,
                 border: 'none',
-                background: '#166534',
-                color: '#fff',
+                background: 'var(--ink)',
+                color: 'var(--bg-surface)',
                 fontWeight: 600,
                 cursor: 'pointer',
               }}
             >
-              Save in OS Keychain
+              {byoSaving ? 'Saving…' : 'Save in OS Keychain'}
             </button>
             <button
               type="button"
@@ -325,54 +370,83 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                 borderRadius: 8,
                 border: '1px solid var(--border-strong)',
                 background: 'var(--bg-surface)',
+                color: 'var(--ink)',
                 fontWeight: 600,
                 cursor: 'pointer',
               }}
             >
-              {byoBusy ? 'Testing…' : 'Test Connection'}
+              {byoTesting ? 'Testing…' : 'Test Connection'}
             </button>
-            {byoPublic?.configured && (
-              <button
-                type="button"
-                disabled={byoBusy}
-                onClick={async () => {
-                  if (!api) return;
-                  setByoPublic(await api.clearByoConfig());
-                  setAccessKeyId('');
-                  setSecretAccessKey('');
-                  setByoMessage('BYO credentials removed from OS Keychain.');
-                  await onStatusChanged();
-                }}
-                style={{
-                  padding: '8px 12px',
-                  borderRadius: 8,
-                  border: '1px solid #fecaca',
-                  background: 'var(--bg-surface)',
-                  color: '#dc2626',
-                  cursor: 'pointer',
-                }}
-              >
-                Disconnect BYO
-              </button>
-            )}
+            {byoPublic?.configured &&
+              (confirmDisconnect ? (
+                <button
+                  type="button"
+                  disabled={byoBusy}
+                  onClick={() => void handleDisconnectByo()}
+                  style={{
+                    padding: '8px 12px',
+                    borderRadius: 8,
+                    border: 'none',
+                    background: 'var(--danger-solid)',
+                    color: '#FFFFFF',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Confirm Disconnect
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={byoBusy}
+                  onClick={() => {
+                    setConfirmDisconnect(true);
+                    if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+                    confirmTimerRef.current = window.setTimeout(() => setConfirmDisconnect(false), 4000);
+                  }}
+                  style={{
+                    padding: '8px 12px',
+                    borderRadius: 8,
+                    border: '1px solid var(--danger-border)',
+                    background: 'var(--bg-surface)',
+                    color: 'var(--danger)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Disconnect BYO
+                </button>
+              ))}
           </div>
         </form>
 
-        {byoMessage && <p style={{ fontSize: 13, color: '#1f2937', margin: '10px 0 0' }}>{byoMessage}</p>}
+        {byoMessage && (
+          <p
+            role={byoMessage.kind === 'error' ? 'alert' : 'status'}
+            style={{
+              fontSize: 13,
+              color: byoMessage.kind === 'error' ? 'var(--danger)' : 'var(--success)',
+              margin: '10px 0 0',
+            }}
+          >
+            {byoMessage.text}
+          </p>
+        )}
 
         {testResult && (
           <div
+            role={testResult.ok ? 'status' : 'alert'}
             style={{
               marginTop: 12,
               padding: 12,
               borderRadius: 8,
-              background: testResult.ok ? '#f0fdf4' : '#fef2f2',
-              border: `1px solid ${testResult.ok ? '#bbf7d0' : '#fecaca'}`,
+              background: testResult.ok ? 'var(--success-soft)' : 'var(--danger-soft)',
+              border: `1px solid ${testResult.ok ? 'var(--success-border)' : 'var(--danger-border)'}`,
+              color: testResult.ok ? 'var(--success)' : 'var(--danger)',
               fontSize: 12,
             }}
           >
             <div style={{ fontWeight: 600, marginBottom: 6 }}>{testResult.message}</div>
-            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', color: 'var(--ink)' }}>
               <span>Write: {testResult.canWrite ? 'PASS' : 'FAIL'}</span>
               <span>Public HEAD: {testResult.publicHeadOk ? 'PASS' : 'FAIL'}</span>
               <span>Range 206: {testResult.range206Ok ? 'PASS' : 'FAIL'}</span>
@@ -383,11 +457,11 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
         )}
 
         <details style={{ marginTop: 14, fontSize: 12 }}>
-          <summary style={{ cursor: 'pointer', fontWeight: 600, color: '#374151' }}>
+          <summary style={{ cursor: 'pointer', fontWeight: 600, color: 'var(--ink-secondary)' }}>
             Recommended R2 / S3 CORS Policy (for transcript captions &amp; range playback)
           </summary>
           <div style={{ position: 'relative', marginTop: 8 }}>
-            <pre style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border)', borderRadius: 8, padding: 10, overflowX: 'auto', margin: 0 }}>
+            <pre style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border)', borderRadius: 8, padding: 10, overflowX: 'auto', margin: 0, color: 'var(--ink)' }}>
               {BYO_RECOMMENDED_CORS_JSON}
             </pre>
             <button
@@ -405,6 +479,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                 borderRadius: 6,
                 border: '1px solid var(--border-strong)',
                 background: 'var(--bg-surface)',
+                color: 'var(--ink)',
                 cursor: 'pointer',
                 fontSize: 11,
               }}
@@ -416,7 +491,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
       </section>
 
       {/* Section 2: Optional Account & $10/mo Paid Hosting */}
-      <section style={{ border: '1px solid var(--border)', borderRadius: 12, padding: 18, background: 'var(--bg-surface)' }}>
+      <section className="yarn-panel" style={{ padding: 18 }}>
         <h2 style={{ margin: '0 0 6px', fontSize: 17 }}>Account &amp; Paid Hosting ($10/month)</h2>
         <p style={{ margin: '0 0 14px', fontSize: 12, color: 'var(--ink-secondary)' }}>
           Optional for Free and BYO users. Sign in to unlock permanent 2K hosting with zero bucket
@@ -448,7 +523,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                   fontSize: 13,
                 }}
               >
-                Send Sign-In Code
+                {authBusy ? 'Sending…' : 'Send Sign-In Code'}
               </button>
             </form>
 
@@ -467,6 +542,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                   style={{
                     padding: '8px 14px',
                     borderRadius: 8,
+                    border: 'none',
                     background: 'var(--ink)',
                     color: 'var(--bg-surface)',
                     fontWeight: 600,
@@ -491,17 +567,13 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                     padding: '2px 10px',
                     borderRadius: 999,
                     background:
-                      account.plan === 'paid'
+                      account.plan === 'paid' || account.plan === 'grace'
                         ? 'var(--accent-soft)'
-                        : account.plan === 'grace'
-                          ? 'var(--accent-soft)'
-                          : 'var(--bg-chrome)',
+                        : 'var(--bg-chrome)',
                     color:
-                      account.plan === 'paid'
+                      account.plan === 'paid' || account.plan === 'grace'
                         ? 'var(--accent)'
-                        : account.plan === 'grace'
-                          ? 'var(--accent)'
-                          : 'var(--ink-secondary)',
+                        : 'var(--ink-secondary)',
                     fontWeight: 600,
                   }}
                 >
@@ -525,6 +597,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                   onClick={async () => {
                     await api?.signOutAccount();
                     setAccount(null);
+                    setAuthMessage({ kind: 'ok', text: 'Signed out.' });
                     await onStatusChanged();
                   }}
                   className="yarn-chip-btn"
@@ -560,12 +633,16 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
               {account.plan !== 'paid' ? (
                 <button
                   type="button"
+                  disabled={billingBusy}
                   onClick={async () => {
                     setAuthMessage(null);
+                    setBillingBusy(true);
                     try {
                       await api?.startPaidCheckout();
                     } catch (err) {
-                      setAuthMessage(err instanceof Error ? err.message : String(err));
+                      setAuthMessage({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+                    } finally {
+                      setBillingBusy(false);
                     }
                   }}
                   style={{
@@ -579,17 +656,21 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                     fontSize: 13,
                   }}
                 >
-                  Upgrade to Paid Hosting ($10/month · 2K Permanent)
+                  {billingBusy ? 'Opening Checkout…' : 'Upgrade to Paid Hosting ($10/month · 2K Permanent)'}
                 </button>
               ) : (
                 <button
                   type="button"
+                  disabled={billingBusy}
                   onClick={async () => {
                     setAuthMessage(null);
+                    setBillingBusy(true);
                     try {
                       await api?.openBillingPortal();
                     } catch (err) {
-                      setAuthMessage(err instanceof Error ? err.message : String(err));
+                      setAuthMessage({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+                    } finally {
+                      setBillingBusy(false);
                     }
                   }}
                   style={{
@@ -597,19 +678,31 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                     borderRadius: 8,
                     border: '1px solid var(--border-strong)',
                     background: 'var(--bg-surface)',
+                    color: 'var(--ink)',
                     fontWeight: 600,
                     cursor: 'pointer',
                     fontSize: 13,
                   }}
                 >
-                  Manage Subscription (Stripe Portal)
+                  {billingBusy ? 'Opening Portal…' : 'Manage Subscription (Stripe Portal)'}
                 </button>
               )}
             </div>
           </div>
         )}
 
-        {authMessage && <p style={{ fontSize: 13, color: '#374151', margin: '10px 0 0' }}>{authMessage}</p>}
+        {authMessage && (
+          <p
+            role={authMessage.kind === 'error' ? 'alert' : 'status'}
+            style={{
+              fontSize: 13,
+              color: authMessage.kind === 'error' ? 'var(--danger)' : 'var(--success)',
+              margin: '10px 0 0',
+            }}
+          >
+            {authMessage.text}
+          </p>
+        )}
       </section>
     </div>
   );

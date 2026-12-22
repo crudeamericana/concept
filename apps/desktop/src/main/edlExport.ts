@@ -24,9 +24,10 @@ const MAX_SEGMENTS_PER_PASS = 40;
 const BATCH_CHUNK_SIZE = 25;
 
 export function buildAtempoChain(speed: number): string {
-  if (Math.abs(speed - 1) < 0.001) return '';
+  if (!Number.isFinite(speed) || speed <= 0 || Math.abs(speed - 1) < 0.001) return '';
+  const clamped = Math.min(8, Math.max(0.25, speed));
   const filters: string[] = [];
-  let remaining = speed;
+  let remaining = clamped;
   while (remaining > 2.0) {
     filters.push('atempo=2.0');
     remaining /= 2.0;
@@ -39,12 +40,13 @@ export function buildAtempoChain(speed: number): string {
   return filters.join(',');
 }
 
-function escapeFfmpegFilterPath(filePath: string): string {
-  // FFmpeg filtergraphs treat backslashes, colons, and single quotes specially
+export function escapeFfmpegFilterPath(filePath: string): string {
+  // Inside FFmpeg single-quoted filter option values, backslashes/colons are normalized and
+  // single quotes must be escaped via '\'' (FFmpeg single quotes do not interpret \').
   return filePath
     .replaceAll('\\', '/')
     .replaceAll(':', '\\:')
-    .replaceAll("'", "\\'");
+    .replaceAll("'", "'\\''");
 }
 
 /**
@@ -58,54 +60,76 @@ export function buildEdlFilterScript(params: {
   maxHeight: number | null;
   audioCleanup?: boolean;
   rnnoiseModelPath?: string | null;
+  skipTrim?: boolean;
 }): string {
-  const segments = normalizeRanges(params.keepSegments);
-  if (segments.length === 0) {
-    throw new Error('Cannot compile EDL filtergraph with zero keepSegments');
-  }
-
+  const safeSpeed = Number.isFinite(params.speed) && params.speed > 0 ? params.speed : 1;
   const lines: string[] = [];
-  const vInputs: string[] = [];
-  const aInputs: string[] = [];
+  let videoSource = '[0:v]';
+  let audioSource = '[0:a]';
 
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i]!;
-    const startSec = (seg.startMs / 1000).toFixed(3);
-    const endSec = (seg.endMs / 1000).toFixed(3);
-    const durSec = (seg.endMs - seg.startMs) / 1000;
+  if (!params.skipTrim) {
+    const segments = normalizeRanges(params.keepSegments);
+    if (segments.length === 0) {
+      throw new Error('Cannot compile EDL filtergraph with zero keepSegments');
+    }
 
-    lines.push(`[0:v]trim=start=${startSec}:end=${endSec},setpts=PTS-STARTPTS[v${i}];`);
-    vInputs.push(`[v${i}]`);
+    const vInputs: string[] = [];
+    const aInputs: string[] = [];
+
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i]!;
+      const startSec = (seg.startMs / 1000).toFixed(3);
+      const endSec = (seg.endMs / 1000).toFixed(3);
+      const durSec = (seg.endMs - seg.startMs) / 1000;
+
+      lines.push(`[0:v]trim=start=${startSec}:end=${endSec},setpts=PTS-STARTPTS[v${i}];`);
+      vInputs.push(`[v${i}]`);
+
+      if (params.hasAudio) {
+        const audioParts = [`atrim=start=${startSec}:end=${endSec}`, 'asetpts=PTS-STARTPTS'];
+        // Smooth internal cut boundaries with 10ms micro fades (zero clicks, zero A/V drift)
+        if (segments.length > 1 && durSec >= 0.06) {
+          if (i > 0) {
+            audioParts.push('afade=t=in:st=0:d=0.01');
+          }
+          if (i < segments.length - 1) {
+            const fadeOutStart = Math.max(0, durSec - 0.01).toFixed(3);
+            audioParts.push(`afade=t=out:st=${fadeOutStart}:d=0.01`);
+          }
+        }
+        lines.push(`[0:a]${audioParts.join(',')}[a${i}];`);
+        aInputs.push(`[a${i}]`);
+      }
+    }
+
+    videoSource = '[v0]';
+    if (segments.length > 1) {
+      lines.push(`${vInputs.join('')}concat=n=${segments.length}:v=1:a=0[vcat];`);
+      videoSource = '[vcat]';
+    }
 
     if (params.hasAudio) {
-      const audioParts = [`atrim=start=${startSec}:end=${endSec}`, 'asetpts=PTS-STARTPTS'];
-      // Smooth internal cut boundaries with 10ms micro fades (zero clicks, zero A/V drift)
-      if (segments.length > 1 && durSec >= 0.06) {
-        if (i > 0) {
-          audioParts.push('afade=t=in:st=0:d=0.01');
-        }
-        if (i < segments.length - 1) {
-          const fadeOutStart = Math.max(0, durSec - 0.01).toFixed(3);
-          audioParts.push(`afade=t=out:st=${fadeOutStart}:d=0.01`);
-        }
+      audioSource = '[a0]';
+      if (segments.length > 1) {
+        lines.push(`${aInputs.join('')}concat=n=${segments.length}:v=0:a=1[acat];`);
+        audioSource = '[acat]';
       }
-      lines.push(`[0:a]${audioParts.join(',')}[a${i}];`);
-      aInputs.push(`[a${i}]`);
+    }
+  } else {
+    lines.push('[0:v]setpts=PTS-STARTPTS[v0];');
+    videoSource = '[v0]';
+    if (params.hasAudio) {
+      lines.push('[0:a]asetpts=PTS-STARTPTS[a0];');
+      audioSource = '[a0]';
     }
   }
 
-  let videoSource = '[v0]';
-  if (segments.length > 1) {
-    lines.push(`${vInputs.join('')}concat=n=${segments.length}:v=1:a=0[vcat];`);
-    videoSource = '[vcat]';
-  }
-
   const vPost: string[] = [];
-  if (Math.abs(params.speed - 1) >= 0.001) {
-    vPost.push(`setpts=PTS/${Number(params.speed.toFixed(4))}`);
+  if (Math.abs(safeSpeed - 1) >= 0.001) {
+    vPost.push(`setpts=PTS/${Number(safeSpeed.toFixed(4))}`);
   }
   if (params.maxHeight !== null) {
-    vPost.push(`scale=-2:'min(${params.maxHeight},ih)'`);
+    vPost.push(`scale=-2:'trunc(min(${params.maxHeight},ih)/2)*2'`);
   } else {
     vPost.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
   }
@@ -115,21 +139,16 @@ export function buildEdlFilterScript(params: {
     // Add semicolon to previous line before appending audio chain
     lines[lines.length - 1] = `${lines[lines.length - 1]};`;
 
-    let audioSource = '[a0]';
-    if (segments.length > 1) {
-      lines.push(`${aInputs.join('')}concat=n=${segments.length}:v=0:a=1[acat];`);
-      audioSource = '[acat]';
-    }
-
     const aPost: string[] = [];
-    const atempo = buildAtempoChain(params.speed);
+    const atempo = buildAtempoChain(safeSpeed);
     if (atempo) aPost.push(atempo);
     if (params.audioCleanup) {
       aPost.push('highpass=f=80');
       if (params.rnnoiseModelPath) {
         aPost.push(`arnndn=m='${escapeFfmpegFilterPath(params.rnnoiseModelPath)}'`);
       }
-      aPost.push('loudnorm=I=-16:TP=-1.5:LRA=11');
+      // Resample back to 48kHz after loudnorm (loudnorm upsamples internally to 192kHz/96kHz)
+      aPost.push('loudnorm=I=-16:TP=-1.5:LRA=11', 'aresample=48000');
     }
 
     if (aPost.length > 0) {
@@ -142,12 +161,17 @@ export function buildEdlFilterScript(params: {
   return lines.join('\n');
 }
 
+const MAX_STDERR_CHARS = 64 * 1024;
+
 async function runFfmpegArgs(binaryPath: string, args: string[]): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(binaryPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(binaryPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
+      if (stderr.length > MAX_STDERR_CHARS) {
+        stderr = stderr.slice(-MAX_STDERR_CHARS);
+      }
     });
     child.on('error', reject);
     child.on('close', (code) => {
@@ -169,9 +193,11 @@ async function renderSingleEdlPass(params: {
   fps: number;
   audioCleanup: boolean;
   rnnoiseModelPath?: string | null;
+  skipTrim?: boolean;
 }): Promise<string> {
   const limits = TIER_LIMITS[params.storageTier];
-  const targetFps = Math.min(params.fps || 30, limits.maxFps);
+  const rawFps = Number.isFinite(params.fps) && params.fps > 0 ? Math.round(params.fps) : 30;
+  const targetFps = Math.max(1, Math.min(rawFps, limits.maxFps));
   const videoBitrate = `${limits.targetVideoBitrateKbps}k`;
   const audioBitrate = `${limits.audioBitrateKbps}k`;
 
@@ -182,6 +208,7 @@ async function renderSingleEdlPass(params: {
     maxHeight: limits.maxHeight,
     audioCleanup: params.audioCleanup,
     rnnoiseModelPath: params.rnnoiseModelPath,
+    skipTrim: params.skipTrim,
   });
 
   const scriptPath = path.join(
@@ -214,6 +241,8 @@ async function renderSingleEdlPass(params: {
         }
 
         args.push(
+          '-fps_mode',
+          'cfr',
           '-r',
           String(targetFps),
           '-c:v',
@@ -233,7 +262,7 @@ async function renderSingleEdlPass(params: {
         }
 
         if (params.hasAudio) {
-          args.push('-c:a', 'aac', '-b:a', audioBitrate);
+          args.push('-c:a', 'aac', '-ar', '48000', '-b:a', audioBitrate);
         } else {
           args.push('-an');
         }
@@ -304,12 +333,13 @@ export async function exportEdlToFaststartMp4(params: {
     const batchDir = await mkdtemp(path.join(os.tmpdir(), 'yarn-edl-batch-'));
     try {
       const batchFiles: string[] = [];
+      let lockedEncoder: string | null = null;
       for (let i = 0; i < segments.length; i += BATCH_CHUNK_SIZE) {
         const chunk = segments.slice(i, i + BATCH_CHUNK_SIZE);
         const batchOut = path.join(batchDir, `batch-${String(batchFiles.length).padStart(3, '0')}.mp4`);
-        await renderSingleEdlPass({
+        const used = await renderSingleEdlPass({
           binaryPath: caps.binaryPath,
-          encoders: caps.availableH264Encoders,
+          encoders: lockedEncoder ? [lockedEncoder] : caps.availableH264Encoders,
           inputPath: params.inputPath,
           outputPath: batchOut,
           keepSegments: chunk,
@@ -319,6 +349,7 @@ export async function exportEdlToFaststartMp4(params: {
           fps,
           audioCleanup: false,
         });
+        lockedEncoder ??= used;
         batchFiles.push(batchOut);
       }
 
@@ -348,16 +379,17 @@ export async function exportEdlToFaststartMp4(params: {
       const mergedInfo = await probeMediaInfo(mergedPath, params.resourcesRoot);
       encoderUsed = await renderSingleEdlPass({
         binaryPath: caps.binaryPath,
-        encoders: caps.availableH264Encoders,
+        encoders: lockedEncoder ? [lockedEncoder, ...caps.availableH264Encoders.filter((e) => e !== lockedEncoder)] : caps.availableH264Encoders,
         inputPath: mergedPath,
         outputPath: params.outputPath,
-        keepSegments: [{ startMs: 0, endMs: Math.max(100, mergedInfo.durationMs) }],
+        keepSegments: segments,
         speed: parsedEdl.speed,
         hasAudio: mergedInfo.hasAudio,
         storageTier: params.storageTier,
         fps,
         audioCleanup: parsedEdl.audioCleanup,
         rnnoiseModelPath: usableRnnoisePath,
+        skipTrim: true,
       });
     } finally {
       await rm(batchDir, { recursive: true, force: true });
@@ -375,6 +407,8 @@ export async function exportEdlToFaststartMp4(params: {
     encoderUsed,
     sizeBytes: fileInfo.size,
     durationMs: outInfo.durationMs || computeEditedDurationMs(parsedEdl),
+    width: outInfo.width,
+    height: outInfo.height,
     faststartVerified,
     elapsedMs: Date.now() - startedAt,
   };
@@ -407,21 +441,29 @@ export async function writeProjectEdl(localDir: string, edl: ProjectEdl): Promis
 
 /**
  * Extracts normalized waveform peak amplitudes (0..1) from a recording's audio track
- * using FFmpeg PCM output so the timeline displays an accurate visual audio waveform.
+ * using constant-memory streaming reduction over FFmpeg PCM output (never buffers full PCM in RAM).
  */
 export async function extractWaveformPeaks(
   mediaPath: string,
   bucketCount = 120,
   resourcesRoot?: string
 ): Promise<number[]> {
-  const safeBuckets = Math.min(400, Math.max(16, Math.round(bucketCount)));
+  const rawBuckets = Number.isFinite(bucketCount) ? Math.round(bucketCount) : 120;
+  const safeBuckets = Math.min(400, Math.max(16, rawBuckets));
   const info = await probeMediaInfo(mediaPath, resourcesRoot);
   if (!info.hasAudio) {
     return new Array<number>(safeBuckets).fill(0);
   }
 
   const binaryPath = resolveFfmpegBinary(resourcesRoot);
-  const chunks: Buffer[] = [];
+  // Streaming pyramid reducer keeps O(safeBuckets) memory (~3KB) even on multi-hour recordings
+  const workingCapacity = safeBuckets * 2;
+  const workingPeaks = new Float32Array(workingCapacity);
+  let samplesPerBin = 1;
+  let binIndex = 0;
+  let samplesInBin = 0;
+  let totalSamples = 0;
+  let carry = Buffer.alloc(0);
 
   await new Promise<void>((resolve) => {
     const child = spawn(
@@ -443,28 +485,53 @@ export async function extractWaveformPeaks(
       ],
       { stdio: ['ignore', 'pipe', 'ignore'] }
     );
-    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      const buf = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+      const usableBytes = buf.byteLength - (buf.byteLength % 4);
+      carry = usableBytes < buf.byteLength ? Buffer.from(buf.subarray(usableBytes)) : Buffer.alloc(0);
+
+      for (let off = 0; off < usableBytes; off += 4) {
+        const val = Math.abs(buf.readFloatLE(off));
+        if (Number.isFinite(val) && val > workingPeaks[binIndex]!) {
+          workingPeaks[binIndex] = val;
+        }
+        totalSamples++;
+        samplesInBin++;
+        if (samplesInBin >= samplesPerBin) {
+          binIndex++;
+          samplesInBin = 0;
+          if (binIndex >= workingCapacity) {
+            for (let i = 0; i < safeBuckets; i++) {
+              workingPeaks[i] = Math.max(workingPeaks[i * 2]!, workingPeaks[i * 2 + 1]!);
+            }
+            workingPeaks.fill(0, safeBuckets);
+            binIndex = safeBuckets;
+            samplesPerBin *= 2;
+          }
+        }
+      }
+    });
     child.on('error', () => resolve());
     child.on('close', () => resolve());
   });
 
-  const pcm = Buffer.concat(chunks);
-  const totalSamples = Math.floor(pcm.byteLength / 4);
-  if (totalSamples === 0) {
+  const filledBins = binIndex + (samplesInBin > 0 ? 1 : 0);
+  if (totalSamples === 0 || filledBins === 0) {
     return new Array<number>(safeBuckets).fill(0);
   }
 
   const peaks = new Array<number>(safeBuckets).fill(0);
-  const samplesPerBucket = totalSamples / safeBuckets;
+  const binsPerOutput = filledBins / safeBuckets;
   let globalMax = 0;
 
   for (let b = 0; b < safeBuckets; b++) {
-    const start = Math.floor(b * samplesPerBucket);
-    const end = Math.min(totalSamples, Math.max(start + 1, Math.floor((b + 1) * samplesPerBucket)));
+    const start = Math.floor(b * binsPerOutput);
+    const end = Math.min(filledBins, Math.max(start + 1, Math.floor((b + 1) * binsPerOutput)));
     let peak = 0;
-    for (let s = start; s < end; s++) {
-      const val = Math.abs(pcm.readFloatLE(s * 4));
-      if (Number.isFinite(val) && val > peak) peak = val;
+    for (let i = start; i < end; i++) {
+      const v = workingPeaks[i]!;
+      if (v > peak) peak = v;
     }
     peaks[b] = peak;
     if (peak > globalMax) globalMax = peak;

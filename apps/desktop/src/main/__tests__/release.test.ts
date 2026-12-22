@@ -24,6 +24,9 @@ describe('SemVer auto-update checker', () => {
     expect(compareSemver('0.2.0', '0.1.9')).toBeGreaterThan(0);
     expect(compareSemver('v1.0.0', '1.0.0')).toBe(0);
     expect(compareSemver('0.1.2', '0.1.10')).toBeLessThan(0);
+    expect(compareSemver('1.0.0', '1.0.0-beta.1')).toBeGreaterThan(0);
+    expect(compareSemver('1.0.0-beta.1', '1.0.0-alpha.2')).toBeGreaterThan(0);
+    expect(compareSemver('1.0.0-alpha.10', '1.0.0-alpha.2')).toBeGreaterThan(0);
   });
 
   it('detects newer GitHub releases and handles 404 / offline states gracefully', async () => {
