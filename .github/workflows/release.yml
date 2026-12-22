@@ -5,6 +5,11 @@ on:
     tags:
       - "v*.*.*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach installers to (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
 
 permissions:
   contents: write
@@ -16,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-15-intel, windows-latest]
 
     steps:
       - name: Checkout
@@ -40,7 +45,7 @@ jobs:
         run: pnpm --filter @yarn/shared build && pnpm --filter @yarn/desktop typecheck
 
       - name: Bundle macOS FFmpeg sidecars (arm64 + x64)
-        if: matrix.os == 'macos-latest'
+        if: startsWith(matrix.os, 'macos-')
         working-directory: apps/desktop
         run: node scripts/fetch-ffmpeg.mjs darwin-arm64 darwin-x64
 
@@ -50,11 +55,10 @@ jobs:
         run: node scripts/fetch-ffmpeg.mjs win32-x64
 
       - name: Package macOS Installer (.dmg + .zip)
-        if: matrix.os == 'macos-latest'
+        if: startsWith(matrix.os, 'macos-')
         working-directory: apps/desktop
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
           MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -65,11 +69,11 @@ jobs:
           if [[ -n "$MAC_CSC_LINK" && -n "$APPLE_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
             echo "Building signed & notarized macOS release..."
             CSC_LINK="$MAC_CSC_LINK" CSC_KEY_PASSWORD="$MAC_CSC_KEY_PASSWORD" \
-              pnpm exec electron-builder --mac --config electron-builder.yml --config.mac.notarize=true --publish onTagOrDraft
+              pnpm exec electron-builder --mac --config electron-builder.yml --config.mac.notarize=true --publish never
           else
             echo "No Apple Developer signing secrets found — building unsigned macOS release..."
             CSC_IDENTITY_AUTO_DISCOVERY=false \
-              pnpm exec electron-builder --mac --config electron-builder.yml --config.mac.identity=null --config.mac.hardenedRuntime=false --config.mac.notarize=false --publish onTagOrDraft
+              pnpm exec electron-builder --mac --config electron-builder.yml --config.mac.identity=null --config.mac.hardenedRuntime=false --config.mac.notarize=false --publish never
           fi
 
       - name: Package Windows Installer (.exe)
@@ -77,7 +81,6 @@ jobs:
         working-directory: apps/desktop
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
         run: |
@@ -85,9 +88,28 @@ jobs:
           if [[ -n "$WIN_CSC_LINK" ]]; then
             echo "Building Authenticode-signed Windows release..."
             CSC_LINK="$WIN_CSC_LINK" CSC_KEY_PASSWORD="$WIN_CSC_KEY_PASSWORD" \
-              pnpm exec electron-builder --win --config electron-builder.yml --publish onTagOrDraft
+              pnpm exec electron-builder --win --config electron-builder.yml --publish never
           else
             echo "No Windows signing secrets found — building unsigned Windows release..."
             CSC_IDENTITY_AUTO_DISCOVERY=false \
-              pnpm exec electron-builder --win --config electron-builder.yml --publish onTagOrDraft
+              pnpm exec electron-builder --win --config electron-builder.yml --publish never
           fi
+
+      - name: Upload installers to GitHub Release
+        working-directory: apps/desktop
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release create "$TAG_NAME" --title "Yarn $TAG_NAME" --generate-notes || true
+          fi
+          shopt -s nullglob
+          files=(release/*.dmg release/*.zip release/*.exe release/*.blockmap release/latest*.yml)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "No release artifacts found in apps/desktop/release/"
+            ls -la release/ || true
+            exit 1
+          fi
+          gh release upload "$TAG_NAME" "${files[@]}" --clobber

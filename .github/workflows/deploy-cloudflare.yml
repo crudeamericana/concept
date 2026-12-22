@@ -1,0 +1,79 @@
+name: Deploy Cloudflare (API + Web Viewer)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/api/**"
+      - "apps/web/**"
+      - "packages/shared/**"
+      - ".github/workflows/deploy-cloudflare.yml"
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    name: Deploy yarn-api & yarn-web
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: 1c12ccc245ca16ad81e21ee97fd47cf7
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify CLOUDFLARE_API_TOKEN secret is set
+        run: |
+          if [[ -z "$CLOUDFLARE_API_TOKEN" ]]; then
+            echo "CLOUDFLARE_API_TOKEN secret is not configured yet — skipping deploy."
+            exit 0
+          fi
+          echo "CF_TOKEN_READY=true" >> "$GITHUB_ENV"
+
+      - name: Setup pnpm
+        if: env.CF_TOKEN_READY == 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+
+      - name: Setup Node.js
+        if: env.CF_TOKEN_READY == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        if: env.CF_TOKEN_READY == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Build @yarn/shared and @yarn/web
+        if: env.CF_TOKEN_READY == 'true'
+        run: pnpm --filter @yarn/shared build && pnpm --filter @yarn/web build
+
+      - name: Deploy yarn-api Worker
+        if: env.CF_TOKEN_READY == 'true'
+        working-directory: apps/api
+        run: pnpm exec wrangler deploy
+
+      - name: Sync optional Worker secrets (Stripe / Resend / Upload)
+        if: env.CF_TOKEN_READY == 'true'
+        working-directory: apps/api
+        env:
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
+          STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
+          STRIPE_PRICE_ID_PAID_10: ${{ secrets.STRIPE_PRICE_ID_PAID_10 }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          UPLOAD_SIGNING_SECRET: ${{ secrets.UPLOAD_SIGNING_SECRET }}
+        run: |
+          for name in STRIPE_SECRET_KEY STRIPE_WEBHOOK_SECRET STRIPE_PRICE_ID_PAID_10 RESEND_API_KEY UPLOAD_SIGNING_SECRET; do
+            val="${!name}"
+            if [[ -n "$val" ]]; then
+              printf '%s' "$val" | pnpm exec wrangler secret put "$name"
+            fi
+          done
+
+      - name: Deploy yarn-web Cloudflare Pages + Functions
+        if: env.CF_TOKEN_READY == 'true'
+        working-directory: apps/web
+        run: ../api/node_modules/.bin/wrangler pages deploy dist --project-name=yarn-web --branch=main
