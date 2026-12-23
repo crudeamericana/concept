@@ -155,6 +155,23 @@ export const CreateGuideCommentRequestSchema = z.object({
 });
 export type CreateGuideCommentRequest = z.infer<typeof CreateGuideCommentRequestSchema>;
 
+export const GuidePolishProposalSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  summary: z.string().trim().max(500),
+  steps: z.array(
+    z.object({
+      id: z.string().min(1),
+      instruction: z.string().trim().min(1).max(1000),
+    })
+  ),
+});
+export type GuidePolishProposal = z.infer<typeof GuidePolishProposalSchema>;
+
+export interface GuidePolishResult extends GuidePolishProposal {
+  source: 'llm' | 'template';
+  polishedCount: number;
+}
+
 export type GuideExportFormat = 'markdown' | 'html' | 'pdf';
 
 export interface GuideExportResult {
@@ -329,6 +346,107 @@ export function buildTemplateInstruction(evidence: GuideActionEvidence): string 
       }
       return `Click ${formatRoleFallback(evidence.elementRole)}.`;
   }
+}
+
+function capitalizeFirstAlpha(text: string): string {
+  return text.replace(/^([*"'(\s]*)([a-z])/, (_m, prefix: string, ch: string) => prefix + ch.toUpperCase());
+}
+
+function ensureTrailingPunctuation(text: string): string {
+  if (!text) return text;
+  if (/[.!?:)]$/.test(text)) return text;
+  return `${text}.`;
+}
+
+function normalizeSentence(raw: string): string {
+  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '';
+  return ensureTrailingPunctuation(capitalizeFirstAlpha(collapsed));
+}
+
+/**
+ * Pure deterministic guide polisher used when local Qwen / llama-cli is unavailable
+ * or returns invalid output. Never invents details and never modifies isSecureField content.
+ */
+export function buildTemplateGuidePolish(guide: GuideDocument): GuidePolishProposal {
+  const visibleSteps = guide.steps.filter((s) => !s.hiddenAsLowConfidence && s.kind !== 'heading');
+  const uniqueApps: string[] = [];
+  const seenApps = new Set<string>();
+  for (const step of visibleSteps) {
+    const app = cleanLabel(step.appName);
+    if (!app) continue;
+    const key = app.toLowerCase();
+    if (seenApps.has(key)) continue;
+    seenApps.add(key);
+    uniqueApps.push(app);
+  }
+
+  const rawTitle = cleanLabel(guide.title);
+  const isGenericTitle =
+    !rawTitle ||
+    /^untitled(\s+guide)?$/i.test(rawTitle) ||
+    /^new\s+guide$/i.test(rawTitle);
+
+  let title: string;
+  if (isGenericTitle) {
+    if (uniqueApps.length === 1) {
+      title = `${uniqueApps[0]} guide`;
+    } else if (uniqueApps.length === 2) {
+      title = `${uniqueApps[0]} and ${uniqueApps[1]} guide`;
+    } else if (uniqueApps.length > 2) {
+      title = `${uniqueApps[0]} workflow guide`;
+    } else {
+      title = 'Step-by-step guide';
+    }
+  } else {
+    const walkthroughMatch = rawTitle.match(/^(.+?)\s+walkthrough$/i);
+    if (walkthroughMatch?.[1]) {
+      title = `${capitalizeFirstAlpha(walkthroughMatch[1].trim())} walkthrough`;
+    } else {
+      title = capitalizeFirstAlpha(rawTitle);
+    }
+  }
+  title = title.slice(0, 200);
+
+  const rawSummary = cleanLabel(guide.summary);
+  let summary: string;
+  if (rawSummary) {
+    summary = normalizeSentence(rawSummary).slice(0, 500);
+  } else if (visibleSteps.length === 0) {
+    summary = 'Add steps to complete this guide.';
+  } else {
+    const stepLabel = `${visibleSteps.length}-step`;
+    if (uniqueApps.length === 1) {
+      summary = `A ${stepLabel} guide in ${uniqueApps[0]}.`;
+    } else if (uniqueApps.length === 2) {
+      summary = `A ${stepLabel} guide across ${uniqueApps[0]} and ${uniqueApps[1]}.`;
+    } else if (uniqueApps.length > 2) {
+      summary = `A ${stepLabel} guide across ${uniqueApps[0]}, ${uniqueApps[1]}, and ${uniqueApps.length - 2} more.`;
+    } else {
+      summary = `A ${stepLabel} guide.`;
+    }
+    summary = summary.slice(0, 500);
+  }
+
+  const steps = visibleSteps.map((step) => {
+    // Never modify instructions for secure/password fields
+    if (step.evidence.isSecureField) {
+      const preserved = step.instruction.trim() || step.evidence.templateInstruction.trim() || 'Enter your password in the secure field.';
+      return {
+        id: step.id,
+        instruction: preserved.slice(0, 1000),
+      };
+    }
+
+    const base = step.instruction.trim() || step.evidence.templateInstruction.trim() || 'Describe this step.';
+    const normalized = normalizeSentence(base) || 'Describe this step.';
+    return {
+      id: step.id,
+      instruction: normalized.slice(0, 1000),
+    };
+  });
+
+  return { title, summary, steps };
 }
 
 export function passesLuhnCheck(rawDigits: string): boolean {

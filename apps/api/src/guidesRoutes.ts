@@ -1,11 +1,11 @@
 import {
   CreateGuideCommentRequestSchema,
-  FREE_DEFAULT_EXPIRY_DAYS,
   InitGuideRequestSchema,
 } from '@yarn/shared';
 import type { Hono } from 'hono';
 import { nanoid } from 'nanoid';
-import { sha256Hex } from './auth.js';
+import { parseExpiryDays, readBoundedUploadBody } from './app.js';
+import { authenticateBearerUser, sha256Hex } from './auth.js';
 import type { MemoryRateLimiter } from './rateLimit.js';
 import type { GuideCommentRow, GuideRow, WorkerEnv } from './types.js';
 
@@ -42,6 +42,29 @@ async function resolveDeviceHash(
   return sha256Hex(raw);
 }
 
+export async function deleteR2Prefix(
+  bucket: R2Bucket,
+  rawPrefix: string,
+  logEvent = 'r2_delete_failed'
+): Promise<void> {
+  const prefix = `${rawPrefix.replace(/\/+$/, '')}/`;
+  let cursor: string | undefined;
+  while (true) {
+    const listed = await bucket.list(cursor ? { prefix, cursor } : { prefix });
+    if (listed.objects.length > 0) {
+      await Promise.all(
+        listed.objects.map((o) =>
+          bucket.delete(o.key).catch((err) => {
+            console.error(JSON.stringify({ event: logEvent, key: o.key, err: String(err) }));
+          })
+        )
+      );
+    }
+    if (!listed.truncated || !listed.cursor) break;
+    cursor = listed.cursor;
+  }
+}
+
 export function registerGuideRoutes(
   app: Hono<{ Bindings: WorkerEnv }>,
   limiter: MemoryRateLimiter
@@ -49,13 +72,16 @@ export function registerGuideRoutes(
   // Initialize a hosted guide share (returns share URL + asset upload base URL)
   app.post('/api/v1/guides/init', async (c) => {
     const ip = getClientIp((h) => c.req.header(h));
-    if (!limiter.check(`guide-init:${ip}`, 20, 60 * 60 * 1000)) {
+    if (!limiter.check(`guide-init:ip:${ip}`, 20, 60 * 60 * 1000)) {
       return c.json({ error: 'Guide upload rate limit exceeded.' }, 429);
     }
 
     const deviceHash = await resolveDeviceHash((h) => c.req.header(h));
     if (!deviceHash) {
       return c.json({ error: 'Missing X-Yarn-Device-Secret header.' }, 401);
+    }
+    if (!limiter.check(`guide-init:dev:${deviceHash}`, 20, 60 * 60 * 1000)) {
+      return c.json({ error: 'Guide upload rate limit exceeded.' }, 429);
     }
 
     const body = await c.req.json().catch(() => null);
@@ -64,9 +90,26 @@ export function registerGuideRoutes(
       return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
     }
 
+    const authUser =
+      parsed.data.storageTier === 'paid' || c.req.header('authorization')
+        ? await authenticateBearerUser(c.env.DB, c.req.header('authorization'))
+        : null;
+
+    if (parsed.data.storageTier === 'paid') {
+      if (!authUser) {
+        return c.json({ error: 'Sign in to use Paid Hosting for guides.' }, 401);
+      }
+      if (authUser.plan !== 'paid') {
+        return c.json(
+          { error: 'An active Paid Hosting subscription is required for permanent guides.' },
+          402
+        );
+      }
+    }
+
     const id = nanoid(10);
     const now = Date.now();
-    const expiryDays = Number(c.env.FREE_EXPIRY_DAYS) || FREE_DEFAULT_EXPIRY_DAYS;
+    const expiryDays = parseExpiryDays(c.env.FREE_EXPIRY_DAYS);
     const expiresAt = parsed.data.storageTier === 'free' ? now + expiryDays * MS_PER_DAY : null;
     const r2Prefix = `guides/${id}`;
     const apiOrigin = new URL(c.req.url).origin;
@@ -82,7 +125,7 @@ export function registerGuideRoutes(
     )
       .bind(
         id,
-        null,
+        authUser?.id ?? null,
         deviceHash,
         parsed.data.title,
         parsed.data.summary ?? '',
@@ -112,6 +155,11 @@ export function registerGuideRoutes(
 
   // Upload a redacted step screenshot or manifest.json to R2
   app.put('/api/v1/guides/:id/assets/:name', async (c) => {
+    const ip = getClientIp((h) => c.req.header(h));
+    if (!limiter.check(`guide-asset-put:ip:${ip}`, 120, 60 * 60 * 1000)) {
+      return c.json({ error: 'Asset upload rate limit exceeded.' }, 429);
+    }
+
     const id = c.req.param('id');
     const name = c.req.param('name');
     if (!GUIDE_ASSET_NAME_RE.test(name) || name.includes('..')) {
@@ -127,6 +175,9 @@ export function registerGuideRoutes(
     if (!deviceHash) {
       return c.json({ error: 'Missing X-Yarn-Device-Secret header.' }, 401);
     }
+    if (!limiter.check(`guide-asset-put:dev:${deviceHash}`, 120, 60 * 60 * 1000)) {
+      return c.json({ error: 'Asset upload rate limit exceeded.' }, 429);
+    }
 
     const guide = await c.env.DB.prepare('SELECT * FROM guides WHERE id = ?')
       .bind(id)
@@ -137,14 +188,15 @@ export function registerGuideRoutes(
     if (guide.owner_device_hash !== deviceHash) {
       return c.json({ error: 'Forbidden' }, 403);
     }
+    if (guide.status !== 'uploading') {
+      return c.json({ error: 'Guide is not open for asset uploads' }, 409);
+    }
 
-    const rawBytes = await c.req.arrayBuffer();
-    if (rawBytes.byteLength === 0) {
-      return c.json({ error: 'Empty asset payload' }, 400);
+    const uploadBody = await readBoundedUploadBody(c.req.raw, MAX_ASSET_BYTES);
+    if (!uploadBody.ok) {
+      return c.json({ error: uploadBody.error }, uploadBody.status);
     }
-    if (rawBytes.byteLength > MAX_ASSET_BYTES) {
-      return c.json({ error: 'Asset exceeds 8 MB limit' }, 413);
-    }
+    const rawBytes = uploadBody.bytes;
 
     const bucket = guide.storage_tier === 'paid' ? c.env.PAID_BUCKET : c.env.FREE_BUCKET;
     const key = `${guide.r2_prefix ?? `guides/${id}`}/${name}`;
@@ -174,6 +226,9 @@ export function registerGuideRoutes(
     if (guide.owner_device_hash !== deviceHash) {
       return c.json({ error: 'Forbidden' }, 403);
     }
+    if (guide.status !== 'uploading') {
+      return c.json({ error: 'Guide is not in uploading state' }, 409);
+    }
 
     const bucket = guide.storage_tier === 'paid' ? c.env.PAID_BUCKET : c.env.FREE_BUCKET;
     const manifestKey = `${guide.r2_prefix ?? `guides/${id}`}/manifest.json`;
@@ -182,9 +237,16 @@ export function registerGuideRoutes(
       return c.json({ error: 'manifest.json must be uploaded before completing share' }, 400);
     }
 
-    const body = (await c.req.json().catch(() => ({}))) as { thumbnailName?: string };
+    const rawBody = await c.req.json().catch(() => null);
+    const body =
+      rawBody && typeof rawBody === 'object' ? (rawBody as { thumbnailName?: unknown }) : {};
     let thumbnailUrl: string | null = guide.thumbnail_url;
-    if (body.thumbnailName && GUIDE_ASSET_NAME_RE.test(body.thumbnailName)) {
+    if (
+      typeof body.thumbnailName === 'string' &&
+      GUIDE_ASSET_NAME_RE.test(body.thumbnailName) &&
+      !body.thumbnailName.includes('..') &&
+      Boolean(ALLOWED_ASSET_MIME[getExt(body.thumbnailName)])
+    ) {
       const apiOrigin = new URL(c.req.url).origin;
       thumbnailUrl = `${apiOrigin}/api/v1/guides/${id}/assets/${body.thumbnailName}`;
     }
@@ -222,8 +284,11 @@ export function registerGuideRoutes(
     if (!guide || guide.status === 'deleted') {
       return c.json({ error: 'Guide not found' }, 404);
     }
-    if (guide.expires_at !== null && guide.expires_at <= Date.now()) {
+    if (guide.status === 'expired' || (guide.expires_at !== null && guide.expires_at <= Date.now())) {
       return c.json({ error: 'Guide expired' }, 410);
+    }
+    if (guide.status !== 'active') {
+      return c.json({ error: 'Guide not found' }, 404);
     }
 
     const bucket = guide.storage_tier === 'paid' ? c.env.PAID_BUCKET : c.env.FREE_BUCKET;
@@ -239,6 +304,7 @@ export function registerGuideRoutes(
       headers: {
         'content-type': mime,
         'x-content-type-options': 'nosniff',
+        'x-robots-tag': 'noindex, nofollow',
         'cache-control': 'public, max-age=300',
       },
     });
@@ -261,11 +327,13 @@ export function registerGuideRoutes(
       `SELECT id, guide_id, step_id, author_name, body, created_at
        FROM guide_comments
        WHERE guide_id = ?
-       ORDER BY created_at ASC`
+       ORDER BY created_at ASC
+       LIMIT 200`
     )
       .bind(id)
       .all<GuideCommentRow>();
 
+    c.header('X-Robots-Tag', 'noindex, nofollow');
     return c.json({
       id: guide.id,
       title: guide.title,
@@ -309,8 +377,11 @@ export function registerGuideRoutes(
     if (!guide || guide.status === 'deleted') {
       return c.json({ error: 'Guide not found' }, 404);
     }
-    if (guide.expires_at !== null && guide.expires_at <= Date.now()) {
+    if (guide.status === 'expired' || (guide.expires_at !== null && guide.expires_at <= Date.now())) {
       return c.json({ error: 'Cannot comment on an expired guide.' }, 410);
+    }
+    if (guide.status !== 'active') {
+      return c.json({ error: 'Guide not found' }, 404);
     }
 
     const commentId = nanoid(12);
@@ -360,11 +431,9 @@ export function registerGuideRoutes(
       return c.json({ error: 'Forbidden' }, 403);
     }
 
-    const bucket = guide.storage_tier === 'paid' ? c.env.PAID_BUCKET : c.env.FREE_BUCKET;
-    const prefix = `${guide.r2_prefix ?? `guides/${id}`}/`;
-    const listed = await bucket.list({ prefix });
-    if (listed.objects.length > 0) {
-      await Promise.all(listed.objects.map((o) => bucket.delete(o.key)));
+    if (guide.storage_tier !== 'byo') {
+      const bucket = guide.storage_tier === 'paid' ? c.env.PAID_BUCKET : c.env.FREE_BUCKET;
+      await deleteR2Prefix(bucket, guide.r2_prefix ?? `guides/${id}`, 'guide_r2_delete_failed');
     }
 
     await c.env.DB.prepare(`UPDATE guides SET status = 'deleted' WHERE id = ?`).bind(id).run();

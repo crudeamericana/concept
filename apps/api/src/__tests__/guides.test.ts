@@ -1,22 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
-import type { GuideCommentRow, GuideRow, WorkerEnv } from '../types.js';
+import { sha256Hex } from '../auth.js';
+import type { GuideCommentRow, GuideRow, UserRow, WorkerEnv } from '../types.js';
 
 interface StoredObj {
   bytes: Uint8Array;
   contentType: string;
 }
 
-function createMockGuideEnv() {
+function createMockGuideEnv(opts?: { listPageSize?: number }) {
   const guides = new Map<string, GuideRow>();
   const comments: GuideCommentRow[] = [];
   const freeObjects = new Map<string, StoredObj>();
+  const paidObjects = new Map<string, StoredObj>();
+  const users = new Map<string, UserRow>();
+  const sessions = new Map<string, { user_id: string; expires_at: number }>();
+  const listPageSize = opts?.listPageSize ?? 1000;
 
   const makeBucket = (store: Map<string, StoredObj>): R2Bucket =>
     ({
-      async put(key: string, value: ArrayBuffer | Uint8Array, opts?: { httpMetadata?: { contentType?: string } }) {
+      async put(key: string, value: ArrayBuffer | Uint8Array, putOpts?: { httpMetadata?: { contentType?: string } }) {
         const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
-        store.set(key, { bytes, contentType: opts?.httpMetadata?.contentType ?? 'application/octet-stream' });
+        store.set(key, { bytes, contentType: putOpts?.httpMetadata?.contentType ?? 'application/octet-stream' });
         return { key, size: bytes.byteLength };
       },
       async head(key: string) {
@@ -37,12 +42,19 @@ function createMockGuideEnv() {
           httpMetadata: { contentType: found.contentType },
         };
       },
-      async list(opts?: { prefix?: string }) {
-        const prefix = opts?.prefix ?? '';
-        const objects = [...store.keys()]
+      async list(listOpts?: { prefix?: string; cursor?: string }) {
+        const prefix = listOpts?.prefix ?? '';
+        const matched = [...store.keys()]
           .filter((k) => k.startsWith(prefix))
-          .map((key) => ({ key }));
-        return { objects, truncated: false };
+          .sort()
+          .filter((k) => !listOpts?.cursor || k > listOpts.cursor);
+        const page = matched.slice(0, listPageSize);
+        const truncated = matched.length > listPageSize;
+        return {
+          objects: page.map((key) => ({ key })),
+          truncated,
+          cursor: truncated ? page[page.length - 1] : undefined,
+        };
       },
       async delete(key: string) {
         store.delete(key);
@@ -105,6 +117,12 @@ function createMockGuideEnv() {
               if (sql.includes('FROM guides WHERE id = ?')) {
                 return (guides.get(String(args[0])) ?? null) as T | null;
               }
+              if (sql.includes('FROM sessions WHERE token_hash = ?')) {
+                return (sessions.get(String(args[0])) ?? null) as T | null;
+              }
+              if (sql.includes('FROM users WHERE id = ?')) {
+                return (users.get(String(args[0])) ?? null) as T | null;
+              }
               return null;
             },
             async all<T>() {
@@ -123,11 +141,11 @@ function createMockGuideEnv() {
   const env = {
     DB: db,
     FREE_BUCKET: makeBucket(freeObjects),
-    PAID_BUCKET: makeBucket(new Map()),
+    PAID_BUCKET: makeBucket(paidObjects),
     PUBLIC_WEB_BASE_URL: 'https://yarn.test',
   } as WorkerEnv;
 
-  return { env, guides, freeObjects };
+  return { env, guides, freeObjects, paidObjects, users, sessions };
 }
 
 describe('Guide Mode sharing API', () => {
@@ -315,5 +333,265 @@ describe('Guide Mode sharing API', () => {
       env
     );
     expect(commentRes.status).toBe(410);
+  });
+
+  it('requires authenticated paid user for storageTier=paid (401 anon, 402 free, 201 paid)', async () => {
+    const app = createApp();
+    const { env, guides, users, sessions } = createMockGuideEnv();
+    const secret = 'device-secret-paid-check';
+
+    // Anonymous paid init -> 401
+    const anonRes = await app.request(
+      'https://api.yarn.test/api/v1/guides/init',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ title: 'Paid Guide', stepCount: 1, storageTier: 'paid' }),
+      },
+      env
+    );
+    expect(anonRes.status).toBe(401);
+
+    // Free user paid init -> 402
+    const freeToken = 'free-session-token';
+    sessions.set(await sha256Hex(freeToken), { user_id: 'u-free', expires_at: Date.now() + 60_000 });
+    users.set('u-free', {
+      id: 'u-free',
+      email: 'free@example.com',
+      plan: 'free',
+      stripe_customer_id: null,
+      stripe_subscription_id: null,
+      storage_used_bytes: 0,
+      plan_expires_at: null,
+      created_at: Date.now(),
+    });
+    const freeRes = await app.request(
+      'https://api.yarn.test/api/v1/guides/init',
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-yarn-device-secret': secret,
+          authorization: `Bearer ${freeToken}`,
+        },
+        body: JSON.stringify({ title: 'Paid Guide', stepCount: 1, storageTier: 'paid' }),
+      },
+      env
+    );
+    expect(freeRes.status).toBe(402);
+
+    // Paid user paid init -> 201 with owner_user_id persisted
+    const paidToken = 'paid-session-token';
+    sessions.set(await sha256Hex(paidToken), { user_id: 'u-paid', expires_at: Date.now() + 60_000 });
+    users.set('u-paid', {
+      id: 'u-paid',
+      email: 'paid@example.com',
+      plan: 'paid',
+      stripe_customer_id: null,
+      stripe_subscription_id: null,
+      storage_used_bytes: 0,
+      plan_expires_at: null,
+      created_at: Date.now(),
+    });
+    const paidRes = await app.request(
+      'https://api.yarn.test/api/v1/guides/init',
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-yarn-device-secret': secret,
+          authorization: `Bearer ${paidToken}`,
+        },
+        body: JSON.stringify({ title: 'Paid Guide', stepCount: 1, storageTier: 'paid' }),
+      },
+      env
+    );
+    expect(paidRes.status).toBe(201);
+    const { id, expiresAt } = (await paidRes.json()) as { id: string; expiresAt: number | null };
+    expect(expiresAt).toBeNull();
+    expect(guides.get(id)?.owner_user_id).toBe('u-paid');
+  });
+
+  it('enforces status state machine, handles null/traversal complete body, sets X-Robots-Tag, and paginates DELETE', async () => {
+    const app = createApp();
+    const { env, guides, freeObjects } = createMockGuideEnv({ listPageSize: 1 });
+    const secret = 'device-secret-state-machine';
+
+    const initRes = await app.request(
+      'https://api.yarn.test/api/v1/guides/init',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ title: 'Hardened Guide', stepCount: 2 }),
+      },
+      env
+    );
+    expect(initRes.status).toBe(201);
+    const { id } = (await initRes.json()) as { id: string };
+
+    // While uploading: GET asset and POST comment -> 404
+    const upAsset = await app.request(`https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`, {}, env);
+    expect(upAsset.status).toBe(404);
+    const upComment = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/comments`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ authorName: 'Alex', body: 'Early comment' }),
+      },
+      env
+    );
+    expect(upComment.status).toBe(404);
+
+    // Upload multiple assets so DELETE exercises pagination (pageSize=1)
+    await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/step-1.png`,
+      { method: 'PUT', headers: { 'x-yarn-device-secret': secret }, body: new Uint8Array([1, 2, 3]) },
+      env
+    );
+    await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/step-2.png`,
+      { method: 'PUT', headers: { 'x-yarn-device-secret': secret }, body: new Uint8Array([4, 5, 6]) },
+      env
+    );
+    await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`,
+      {
+        method: 'PUT',
+        headers: { 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ steps: [] }),
+      },
+      env
+    );
+
+    // Complete with literal JSON null body -> 200 (no crash)
+    const completeNullRes = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/complete`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-yarn-device-secret': secret },
+        body: 'null',
+      },
+      env
+    );
+    expect(completeNullRes.status).toBe(200);
+    const completeNullData = (await completeNullRes.json()) as { thumbnailUrl: string | null };
+    expect(completeNullData.thumbnailUrl).toBeNull();
+
+    // X-Robots-Tag present on GET guide & GET asset
+    const getGuide = await app.request(`https://api.yarn.test/api/v1/guides/${id}`, {}, env);
+    expect(getGuide.status).toBe(200);
+    expect(getGuide.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+
+    const getAsset = await app.request(`https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`, {}, env);
+    expect(getAsset.status).toBe(200);
+    expect(getAsset.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+
+    // PUT /assets/:name & POST /complete after active -> 409
+    const putAfterActive = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/step-3.png`,
+      { method: 'PUT', headers: { 'x-yarn-device-secret': secret }, body: new Uint8Array([7]) },
+      env
+    );
+    expect(putAfterActive.status).toBe(409);
+
+    const completeAfterActive = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/complete`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ thumbnailName: '..evil.html' }),
+      },
+      env
+    );
+    expect(completeAfterActive.status).toBe(409);
+
+    // Expired with expires_at: null -> 410 on assets/comments and 409 on PUT/complete
+    const g = guides.get(id)!;
+    g.status = 'expired';
+    g.expires_at = null;
+    expect(
+      (await app.request(`https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`, {}, env)).status
+    ).toBe(410);
+    expect(
+      (
+        await app.request(
+          `https://api.yarn.test/api/v1/guides/${id}/comments`,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ authorName: 'Alex', body: 'Expired' }),
+          },
+          env
+        )
+      ).status
+    ).toBe(410);
+    expect(
+      (
+        await app.request(
+          `https://api.yarn.test/api/v1/guides/${id}/assets/step-1.png`,
+          { method: 'PUT', headers: { 'x-yarn-device-secret': secret }, body: new Uint8Array([9]) },
+          env
+        )
+      ).status
+    ).toBe(409);
+    expect(
+      (
+        await app.request(
+          `https://api.yarn.test/api/v1/guides/${id}/complete`,
+          { method: 'POST', headers: { 'x-yarn-device-secret': secret } },
+          env
+        )
+      ).status
+    ).toBe(409);
+
+    // Paginated DELETE removes all 3 objects even with listPageSize=1
+    const delRes = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}`,
+      { method: 'DELETE', headers: { 'x-yarn-device-secret': secret } },
+      env
+    );
+    expect(delRes.status).toBe(200);
+    expect(freeObjects.size).toBe(0);
+  });
+
+  it('ignores traversal and disallowed-extension thumbnailName in POST /complete', async () => {
+    const app = createApp();
+    const { env, guides } = createMockGuideEnv();
+    const secret = 'device-secret-thumb-check';
+
+    const initRes = await app.request(
+      'https://api.yarn.test/api/v1/guides/init',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ title: 'Thumb Check', stepCount: 1 }),
+      },
+      env
+    );
+    const { id } = (await initRes.json()) as { id: string };
+    await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`,
+      {
+        method: 'PUT',
+        headers: { 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ steps: [] }),
+      },
+      env
+    );
+
+    const completeRes = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/complete`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ thumbnailName: '..evil.html' }),
+      },
+      env
+    );
+    expect(completeRes.status).toBe(200);
+    const data = (await completeRes.json()) as { thumbnailUrl: string | null };
+    expect(data.thumbnailUrl).toBeNull();
+    expect(guides.get(id)?.thumbnail_url).toBeNull();
   });
 });

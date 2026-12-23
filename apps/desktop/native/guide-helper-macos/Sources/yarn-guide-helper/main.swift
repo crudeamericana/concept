@@ -800,6 +800,8 @@ final class EventCaptureLoop {
             (1 << CGEventType.keyDown.rawValue)
 
         let refcon = Unmanaged.passUnretained(self).toOpaque()
+        // Prefer .cgSessionEventTap over .cghidEventTap: runs in the non-root logged-in user
+        // session and populates .eventTargetUnixProcessID needed for excludedApps filtering and AX inspection.
         guard let createdTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .tailAppendEventTap,
@@ -812,6 +814,13 @@ final class EventCaptureLoop {
             running = false
             exitSemaphore = nil
             lock.unlock()
+            if AXIsProcessTrusted() {
+                emit([
+                    "type": "warning",
+                    "code": "event_tap_failed",
+                    "message": "Failed to create CGEvent tap despite Accessibility permission being granted."
+                ])
+            }
             doneSemaphore.signal()
             return
         }

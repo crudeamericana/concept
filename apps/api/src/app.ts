@@ -47,7 +47,7 @@ const MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024;
 const MAX_TRANSCRIPT_BYTES = 5 * 1024 * 1024;
 const MAX_STRIPE_WEBHOOK_BYTES = 1024 * 1024;
 
-function parseExpiryDays(raw?: string): number {
+export function parseExpiryDays(raw?: string): number {
   const parsed = Number(raw);
   if (Number.isFinite(parsed) && parsed >= FREE_MIN_EXPIRY_DAYS && parsed <= FREE_MAX_EXPIRY_DAYS) {
     return Math.round(parsed);
@@ -131,7 +131,7 @@ function getAffectedRowCount(res: unknown): number {
  * Reads an upload body while strictly enforcing `maxBytes` without buffering unbounded data
  * if a client omits or spoofs `Content-Length`.
  */
-async function readBoundedUploadBody(
+export async function readBoundedUploadBody(
   request: Request,
   maxBytes: number
 ): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; status: 400 | 413; error: string }> {

@@ -10,6 +10,7 @@ import type {
   GuideExportFormat,
   GuideExportResult,
   GuidePermissionStatus,
+  GuidePolishResult,
   GuideStartOptions,
   LocalGuideSummary,
 } from './guide.js';
@@ -288,6 +289,7 @@ export interface DesktopApi {
       guide: LocalGuideSummary;
     }>;
     unpublish: (id: string) => Promise<LocalGuideSummary | null>;
+    polish: (id: string) => Promise<GuidePolishResult>;
   };
 
   toMediaUrl: (filePath: string) => string;

@@ -1,5 +1,6 @@
 import { createApp } from './app.js';
-import type { VideoRow, WorkerEnv } from './types.js';
+import { deleteR2Prefix } from './guidesRoutes.js';
+import type { GuideRow, VideoRow, WorkerEnv } from './types.js';
 
 const app = createApp();
 
@@ -26,6 +27,29 @@ export default {
     )
       .bind(now)
       .run();
+
+    // 1b. Purge R2 objects and mark expired free-tier active guides
+    const expiredFreeGuides = await env.DB.prepare(
+      `SELECT id, storage_tier, r2_prefix
+       FROM guides
+       WHERE storage_tier = 'free' AND status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?
+       LIMIT 200`
+    )
+      .bind(now)
+      .all<Pick<GuideRow, 'id' | 'storage_tier' | 'r2_prefix'>>();
+
+    for (const g of expiredFreeGuides.results ?? []) {
+      await deleteR2Prefix(
+        env.FREE_BUCKET,
+        g.r2_prefix ?? `guides/${g.id}`,
+        'cron_guide_r2_delete_failed'
+      );
+      await env.DB.prepare(
+        `UPDATE guides SET status = 'expired' WHERE id = ? AND status = 'active'`
+      )
+        .bind(g.id)
+        .run();
+    }
 
     // 2. Purge R2 objects for abandoned single-part uploads (>24h) before marking expired
     const staleUploads = await env.DB.prepare(
@@ -58,6 +82,32 @@ export default {
       .bind(staleUploadCutoff)
       .run();
 
+    // 2b. Purge R2 objects for stale uploading guides (>24h) before marking expired
+    const staleGuides = await env.DB.prepare(
+      `SELECT id, storage_tier, r2_prefix
+       FROM guides
+       WHERE status = 'uploading' AND created_at <= ?
+       LIMIT 200`
+    )
+      .bind(staleUploadCutoff)
+      .all<Pick<GuideRow, 'id' | 'storage_tier' | 'r2_prefix'>>();
+
+    for (const g of staleGuides.results ?? []) {
+      if (g.storage_tier === 'free' || g.storage_tier === 'paid') {
+        const bucket = g.storage_tier === 'paid' ? env.PAID_BUCKET : env.FREE_BUCKET;
+        await deleteR2Prefix(
+          bucket,
+          g.r2_prefix ?? `guides/${g.id}`,
+          'cron_guide_r2_delete_failed'
+        );
+      }
+      await env.DB.prepare(
+        `UPDATE guides SET status = 'expired' WHERE id = ? AND status = 'uploading'`
+      )
+        .bind(g.id)
+        .run();
+    }
+
     // 3. Downgrade elapsed 30-day grace-period users and clean up their expired paid objects
     const expiredGraceUsers = await env.DB.prepare(
       `SELECT id FROM users
@@ -89,6 +139,27 @@ export default {
 
       await env.DB.prepare(
         `UPDATE videos SET status = 'expired' WHERE owner_user_id = ? AND storage_tier = 'paid' AND status = 'active'`
+      )
+        .bind(u.id)
+        .run();
+
+      const paidGuides = await env.DB.prepare(
+        `SELECT id, r2_prefix FROM guides
+         WHERE owner_user_id = ? AND storage_tier = 'paid' AND status = 'active'`
+      )
+        .bind(u.id)
+        .all<Pick<GuideRow, 'id' | 'r2_prefix'>>();
+
+      for (const g of paidGuides.results ?? []) {
+        await deleteR2Prefix(
+          env.PAID_BUCKET,
+          g.r2_prefix ?? `guides/${g.id}`,
+          'cron_paid_guide_r2_delete_failed'
+        );
+      }
+
+      await env.DB.prepare(
+        `UPDATE guides SET status = 'expired' WHERE owner_user_id = ? AND storage_tier = 'paid' AND status = 'active'`
       )
         .bind(u.id)
         .run();

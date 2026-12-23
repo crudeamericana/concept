@@ -5,10 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  GuidePolishProposalSchema,
   TranscriptSchema,
+  buildTemplateGuidePolish,
   generateExtractiveTitle,
   getAiModelCatalogEntry,
   type AiRuntimeStatus,
+  type GuideDocument,
+  type GuidePolishProposal,
+  type GuidePolishResult,
   type Transcript,
   type TranscriptWord,
 } from '@yarn/shared';
@@ -419,4 +424,174 @@ export async function suggestAutoTitleLocal(params: {
   }
 
   return { title: fallbackTitle, source: 'extractive' };
+}
+
+const UNSAFE_POLISH_HTML_RE =
+  /<\s*\/?\s*(?:script|iframe|object|embed|svg|img|style|link|meta)\b|javascript\s*:/i;
+
+function hasUnsafePolishContent(text: string): boolean {
+  return UNSAFE_POLISH_HTML_RE.test(text);
+}
+
+function countPolishChanges(guide: GuideDocument, proposal: GuidePolishProposal): number {
+  let changes = 0;
+  if (proposal.title !== guide.title) changes += 1;
+  if (proposal.summary !== guide.summary) changes += 1;
+  const origById = new Map(guide.steps.map((s) => [s.id, s]));
+  for (const step of proposal.steps) {
+    const orig = origById.get(step.id);
+    if (orig && orig.instruction !== step.instruction) {
+      changes += 1;
+    }
+  }
+  return changes;
+}
+
+function extractFirstJsonObject(raw: string): unknown {
+  const start = raw.indexOf('{');
+  const end = raw.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error('No JSON object found in model output');
+  }
+  return JSON.parse(raw.slice(start, end + 1)) as unknown;
+}
+
+/**
+ * Optionally polishes a guide's title, summary, and visible non-heading step instructions
+ * using local `llama.cpp` + `Qwen2.5-0.5B-Instruct`.
+ *
+ * Privacy & safety guardrails:
+ * - Prompt contains ONLY safe structured metadata (`id`, `kind`, `appName`, `templateInstruction`).
+ *   Never sends `nearbyText`, raw OCR, typed values, URLs, notes, or `isSecureField` secrets.
+ * - Rejects malformed JSON, Zod schema violations, unknown/dropped/duplicate step IDs, and
+ *   HTML/script injection.
+ * - Falls back cleanly to deterministic `buildTemplateGuidePolish()` on any error or missing runtime.
+ */
+export async function polishGuideLocal(params: {
+  guide: GuideDocument;
+  llamaModelPath?: string | null;
+  resourcesRoot?: string;
+  runLlamaImpl?: (binaryPath: string, args: string[], timeoutMs: number) => Promise<string>;
+}): Promise<GuidePolishResult> {
+  const fallback = buildTemplateGuidePolish(params.guide);
+  const fallbackResult: GuidePolishResult = {
+    ...fallback,
+    source: 'template',
+    polishedCount: countPolishChanges(params.guide, fallback),
+  };
+
+  if (!params.llamaModelPath || !existsSync(params.llamaModelPath)) {
+    return fallbackResult;
+  }
+
+  const visibleSteps = params.guide.steps.filter(
+    (s) => !s.hiddenAsLowConfidence && s.kind !== 'heading'
+  );
+  const visibleStepIds = new Set(visibleSteps.map((s) => s.id));
+  const secureStepById = new Map(
+    visibleSteps
+      .filter((s) => Boolean(s.evidence.isSecureField))
+      .map((s) => [s.id, s])
+  );
+
+  const runtimes = await probeAiRuntimes(params.resourcesRoot);
+  const binaryPath = runtimes.llamaCliPath ?? (params.runLlamaImpl ? 'llama-cli' : null);
+  if (!binaryPath) {
+    return fallbackResult;
+  }
+
+  const safeStepsPayload = visibleSteps.map((step) => ({
+    id: step.id,
+    kind: step.kind,
+    appName: step.appName ?? '',
+    templateInstruction: step.evidence.isSecureField
+      ? 'Enter your password in the secure field.'
+      : step.evidence.templateInstruction,
+  }));
+
+  const prompt = [
+    'You polish step-by-step software guides into concise, clear English.',
+    'Return ONLY valid JSON with this exact shape (no markdown, no explanation):',
+    '{"title":"...","summary":"...","steps":[{"id":"...","instruction":"..."}]}',
+    'Rules:',
+    '- Keep every step id unchanged and include every step.',
+    '- Do not invent facts, URLs, credentials, or HTML.',
+    '- Keep instructions concise and actionable.',
+    '',
+    'Input steps JSON:',
+    JSON.stringify(safeStepsPayload),
+    '',
+    'JSON:',
+  ].join('\n');
+
+  const runLlama = params.runLlamaImpl ?? runLlamaPrompt;
+
+  try {
+    const stdout = await runLlama(
+      binaryPath,
+      [
+        '-m',
+        params.llamaModelPath,
+        '-p',
+        prompt,
+        '-n',
+        '512',
+        '--temp',
+        '0.2',
+        '--no-display-prompt',
+        '-no-cnv',
+      ],
+      30_000
+    );
+
+    const parsedJson = extractFirstJsonObject(stdout);
+    const parsed = GuidePolishProposalSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      return fallbackResult;
+    }
+
+    const proposal = parsed.data;
+    if (hasUnsafePolishContent(proposal.title) || hasUnsafePolishContent(proposal.summary)) {
+      return fallbackResult;
+    }
+
+    const seenIds = new Set<string>();
+    const validatedSteps: GuidePolishProposal['steps'] = [];
+    for (const item of proposal.steps) {
+      if (!visibleStepIds.has(item.id)) return fallbackResult;
+      if (seenIds.has(item.id)) return fallbackResult;
+      if (hasUnsafePolishContent(item.instruction)) return fallbackResult;
+      seenIds.add(item.id);
+
+      const secureOrig = secureStepById.get(item.id);
+      validatedSteps.push(
+        secureOrig
+          ? {
+              id: item.id,
+              instruction: (
+                secureOrig.instruction.trim() || 'Enter your password in the secure field.'
+              ).slice(0, 1000),
+            }
+          : item
+      );
+    }
+
+    if (seenIds.size !== visibleStepIds.size) {
+      return fallbackResult;
+    }
+
+    const finalProposal: GuidePolishProposal = {
+      title: proposal.title,
+      summary: proposal.summary,
+      steps: validatedSteps,
+    };
+
+    return {
+      ...finalProposal,
+      source: 'llm',
+      polishedCount: countPolishChanges(params.guide, finalProposal),
+    };
+  } catch {
+    return fallbackResult;
+  }
 }

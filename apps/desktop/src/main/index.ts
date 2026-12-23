@@ -29,6 +29,7 @@ import { GuideHelperClient } from './guideHelper.js';
 import { GuideManager } from './guideManager.js';
 import { GuideShareManager } from './guideShareManager.js';
 import {
+  polishGuideLocal,
   probeAiRuntimes,
   readTranscript,
   suggestAutoTitleLocal,
@@ -745,6 +746,12 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle('guides:unpublish', (_evt, id: string) =>
     guideShareManager.unpublishGuide(id)
   );
+  ipcMain.handle('guides:polish', async (_evt, id: string) => {
+    const guide = await guideManager.get(id);
+    if (!guide) throw new Error(`Guide not found: ${id}`);
+    const llamaModelPath = aiModelManager.getFirstInstalledByKind('title')?.localPath ?? null;
+    return polishGuideLocal({ guide, llamaModelPath, resourcesRoot });
+  });
 
   app.on('activate', () => {
     windowManager.createMainWindow();

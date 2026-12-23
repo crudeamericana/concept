@@ -188,6 +188,7 @@ const desktopApi: DesktopApi = {
     share: (id: string, storageTier?: 'free' | 'paid') =>
       ipcRenderer.invoke('guides:share', id, storageTier),
     unpublish: (id: string) => ipcRenderer.invoke('guides:unpublish', id),
+    polish: (id: string) => ipcRenderer.invoke('guides:polish', id),
   },
 
   toMediaUrl: (filePath: string) => `yarn-media://local?path=${encodeURIComponent(filePath)}`,

@@ -278,6 +278,7 @@ export function GuideEditorView({
   }
 
   const [sharing, setSharing] = useState(false);
+  const [polishing, setPolishing] = useState(false);
   const [shareUrl, setShareUrl] = useState<string | null>(null);
 
   useEffect(() => {
@@ -341,6 +342,37 @@ export function GuideEditorView({
     }
   }
 
+  async function handlePolish() {
+    setError(null);
+    setPolishing(true);
+    setExportStatus('Polishing text locally…');
+    try {
+      await persistNow(doc);
+      const res = await api.polish(doc.id);
+      const nextById = new Map(res.steps.map((s) => [s.id, s.instruction]));
+      applyChange((prev) => ({
+        ...prev,
+        title: res.title,
+        summary: res.summary,
+        steps: prev.steps.map((step) => {
+          const polished = nextById.get(step.id);
+          if (!polished || step.evidence.isSecureField) return step;
+          return { ...step, instruction: polished };
+        }),
+      }));
+      const sourceLabel = res.source === 'llm' ? 'Qwen' : 'template';
+      const stepCount = res.steps.length;
+      setExportStatus(
+        `Polished title, summary & ${stepCount} step${stepCount === 1 ? '' : 's'} locally (${sourceLabel}).`
+      );
+    } catch (err) {
+      setExportStatus(null);
+      setError(err instanceof Error ? err.message : 'Failed to polish guide text.');
+    } finally {
+      setPolishing(false);
+    }
+  }
+
   let visibleStepNum = 0;
 
   return (
@@ -391,6 +423,14 @@ export function GuideEditorView({
                 Privacy: {redactionCount} blur{redactionCount === 1 ? '' : 's'}
               </span>
             )}
+            <button
+              type="button"
+              className="yarn-btn"
+              disabled={polishing}
+              onClick={() => void handlePolish()}
+            >
+              {polishing ? 'Polishing…' : 'Polish text'}
+            </button>
             <button
               type="button"
               className="yarn-btn"

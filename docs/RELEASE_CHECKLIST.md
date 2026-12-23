@@ -72,3 +72,8 @@ Configure these repository secrets before pushing a release tag (`git tag v1.0.0
 - [ ] **Instant Sharing & Viewer**: Share a free recording → link copies immediately → Slack/Discord unfurls title + thumbnail → viewer opened seconds after clicking Share shows auto-polling uploading screen → zero-account comments, emoji reactions, speed controls, and synced captions work seamlessly.
 - [ ] **BYO Storage ($0 Operator Cost)**: Configure personal R2/S3 bucket → "Test Connection" passes all 5 checks (Write, Public HEAD, Range 206, CORS, Cleanup) → 4K video uploads directly to user's bucket → link-preserving Free/Paid → BYO migration keeps the exact short URL intact.
 - [ ] **Paid Hosting ($10/month)**: Magic-link sign-in → Stripe Checkout → 2K permanent upload increments `storage_used_bytes` → cancellation enters 30-day grace period with intact videos and one-click BYO migration.
+- [ ] **Stage 5C-4 / Spike 1: Guide Mode Real Hardware Verification Gate (manual gate before tagging `v0.2.0`; cannot run in headless Linux CI)**: On real macOS and Windows hardware, exercise Guide Mode across **Chrome/Edge, Slack, Finder/Explorer, System Settings, and Figma** and confirm:
+  - ≥85% accessible element label accuracy
+  - ≥95% pre-click frame capture rate
+  - 0 password / secure-field values written to `guide.json`
+  - Zero perceptible input or UI lag during capture
