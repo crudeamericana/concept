@@ -27,6 +27,7 @@ import { AiModelManager } from './aiModelManager.js';
 import { exportGuideDocument } from './guideExport.js';
 import { GuideHelperClient } from './guideHelper.js';
 import { GuideManager } from './guideManager.js';
+import { GuideShareManager } from './guideShareManager.js';
 import {
   probeAiRuntimes,
   readTranscript,
@@ -267,6 +268,12 @@ async function bootstrap(): Promise<void> {
       }
     },
   });
+  const guideShareManager = new GuideShareManager(
+    libraryDb,
+    guideManager,
+    deviceAuth,
+    resourcesRoot
+  );
 
   // Serve local recordings, thumbnails, and guide screenshots strictly scoped inside allowed roots
   protocol.handle('yarn-media', (request) =>
@@ -732,6 +739,12 @@ async function bootstrap(): Promise<void> {
       },
     });
   });
+  ipcMain.handle('guides:share', (_evt, id: string, storageTier?: 'free' | 'paid') =>
+    guideShareManager.shareGuide(id, storageTier)
+  );
+  ipcMain.handle('guides:unpublish', (_evt, id: string) =>
+    guideShareManager.unpublishGuide(id)
+  );
 
   app.on('activate', () => {
     windowManager.createMainWindow();

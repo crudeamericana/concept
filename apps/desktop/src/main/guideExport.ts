@@ -97,13 +97,14 @@ export function buildGuideImageFilter(step: GuideStep): {
  * Generates export-safe (redacted, highlighted, cropped) step images in
  * `<guideDir>/exports/assets/` and never mutates the local originals.
  */
-async function prepareExportImages(
+export async function prepareExportImages(
   guide: GuideDocument,
   guideDir: string,
   resourcesRoot?: string
 ): Promise<{
   dataUriMap: Record<string, string>;
   relPathMap: Record<string, string>;
+  filePathMap: Record<string, string>;
   redactionsApplied: number;
 }> {
   const assetsDir = path.join(guideDir, 'exports', 'assets');
@@ -113,6 +114,7 @@ async function prepareExportImages(
   const ffmpegBin = resolveFfmpegBinary(resourcesRoot);
   const dataUriMap: Record<string, string> = {};
   const relPathMap: Record<string, string> = {};
+  const filePathMap: Record<string, string> = {};
   let redactionsApplied = 0;
 
   let stepNum = 0;
@@ -153,9 +155,10 @@ async function prepareExportImages(
     const mime = mimeForExt(path.extname(chosenAbs));
     dataUriMap[step.id] = `data:${mime};base64,${bytes.toString('base64')}`;
     relPathMap[step.id] = `assets/${path.basename(chosenAbs)}`;
+    filePathMap[step.id] = chosenAbs;
   }
 
-  return { dataUriMap, relPathMap, redactionsApplied };
+  return { dataUriMap, relPathMap, filePathMap, redactionsApplied };
 }
 
 export async function exportGuideDocument(

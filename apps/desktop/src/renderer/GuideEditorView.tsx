@@ -277,11 +277,24 @@ export function GuideEditorView({
     setDrawModeByStep((prev) => ({ ...prev, [stepId]: 'none' }));
   }
 
+  const [sharing, setSharing] = useState(false);
+  const [shareUrl, setShareUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    void api
+      .list()
+      .then((list) => {
+        const meta = list.find((g) => g.id === doc.id);
+        setShareUrl(meta?.share?.shareUrl ?? null);
+      })
+      .catch(() => null);
+  }, [api, doc.id]);
+
   async function handleExport(format: GuideExportFormat) {
     setError(null);
     setExportStatus(`Exporting ${format.toUpperCase()}…`);
     try {
-      await api.save(doc);
+      await persistNow(doc);
       const res = await api.export(doc.id, format);
       setExportStatus(
         `Saved ${format.toUpperCase()} (${Math.max(1, Math.round(res.sizeBytes / 1024))} KB` +
@@ -291,6 +304,40 @@ export function GuideEditorView({
     } catch (err) {
       setExportStatus(null);
       setError(err instanceof Error ? err.message : `Failed to export ${format.toUpperCase()}.`);
+    }
+  }
+
+  async function handleShare() {
+    setError(null);
+    setSharing(true);
+    setExportStatus('Redacting & uploading guide…');
+    try {
+      await persistNow(doc);
+      const res = await api.share(doc.id, 'free');
+      setShareUrl(res.shareUrl);
+      await window.yarn?.copyToClipboard(res.shareUrl);
+      setExportStatus(
+        `Shared link copied! (${res.redactionsApplied} redaction${res.redactionsApplied === 1 ? '' : 's'} baked)`
+      );
+    } catch (err) {
+      setExportStatus(null);
+      setError(err instanceof Error ? err.message : 'Failed to share guide.');
+    } finally {
+      setSharing(false);
+    }
+  }
+
+  async function handleUnpublish() {
+    setError(null);
+    setSharing(true);
+    try {
+      await api.unpublish(doc.id);
+      setShareUrl(null);
+      setExportStatus('Guide unpublished — now local only.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to unpublish guide.');
+    } finally {
+      setSharing(false);
     }
   }
 
@@ -360,11 +407,41 @@ export function GuideEditorView({
             </button>
             <button
               type="button"
-              className="yarn-btn yarn-btn-primary"
+              className="yarn-btn"
               onClick={() => void handleExport('pdf')}
             >
               Export PDF
             </button>
+            <button
+              type="button"
+              className="yarn-btn yarn-btn-primary"
+              disabled={sharing}
+              onClick={() => void handleShare()}
+            >
+              {sharing ? 'Sharing…' : shareUrl ? 'Update share' : 'Share link'}
+            </button>
+            {shareUrl && (
+              <>
+                <button
+                  type="button"
+                  className="yarn-btn"
+                  onClick={() => {
+                    void window.yarn?.copyToClipboard(shareUrl);
+                    setExportStatus('Share link copied to clipboard.');
+                  }}
+                >
+                  Copy link
+                </button>
+                <button
+                  type="button"
+                  className="yarn-btn yarn-btn-danger"
+                  disabled={sharing}
+                  onClick={() => void handleUnpublish()}
+                >
+                  Unpublish
+                </button>
+              </>
+            )}
             <button
               type="button"
               className="yarn-btn"

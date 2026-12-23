@@ -280,6 +280,14 @@ export interface DesktopApi {
     delete: (id: string) => Promise<boolean>;
     reveal: (id: string) => Promise<void>;
     export: (id: string, format: GuideExportFormat) => Promise<GuideExportResult>;
+    share: (id: string, storageTier?: 'free' | 'paid') => Promise<{
+      shareId: string;
+      shareUrl: string;
+      expiresAt: number | null;
+      redactionsApplied: number;
+      guide: LocalGuideSummary;
+    }>;
+    unpublish: (id: string) => Promise<LocalGuideSummary | null>;
   };
 
   toMediaUrl: (filePath: string) => string;

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
-import type {
-  GuideCaptureState,
-  GuideDocument,
-  GuidePermissionStatus,
-  LocalGuideSummary,
+import {
+  computeLibraryStatusBadge,
+  type GuideCaptureState,
+  type GuideDocument,
+  type GuidePermissionStatus,
+  type LocalGuideSummary,
 } from '@yarn/shared';
 
 interface GuidesViewProps {
@@ -421,7 +422,7 @@ export function GuidesView({ onOpenGuide, onGuideListChanged }: GuidesViewProps)
                       ? ` · ${g.redactionCount} redaction${g.redactionCount === 1 ? '' : 's'}`
                       : ''}
                     {' · '}
-                    Local only
+                    {computeLibraryStatusBadge(g.share).label}
                   </div>
                   <div style={{ marginTop: 'auto', paddingTop: 6, display: 'flex', gap: 6 }}>
                     <button
