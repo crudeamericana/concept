@@ -104,7 +104,9 @@ func inspectElement(at point: CGPoint, screenBounds: CGRect) -> [String: Any] {
        let posAx = posVal, let sizeAx = sizeVal {
         var origin = CGPoint.zero
         var size = CGSize.zero
-        if AXValueGetValue(posAx as! AXValue, .cgPoint, &origin),
+        if CFGetTypeID(posAx) == AXValueGetTypeID(),
+           CFGetTypeID(sizeAx) == AXValueGetTypeID(),
+           AXValueGetValue(posAx as! AXValue, .cgPoint, &origin),
            AXValueGetValue(sizeAx as! AXValue, .cgSize, &size),
            screenBounds.width > 0, screenBounds.height > 0 {
             let nx = max(0.0, min(1.0, (origin.x - screenBounds.origin.x) / screenBounds.width))
@@ -211,12 +213,18 @@ while let line = readLine() {
             "frameDiff": 1.0
         ]
         #if os(macOS)
-        let mouseLoc = NSEvent.mouseLocation
-        let bounds = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1280, height: 720)
-        // Flip AppKit bottom-left Y to Quartz top-left Y for AX lookup
-        let axPoint = CGPoint(x: mouseLoc.x, y: bounds.height - mouseLoc.y)
-        let axInfo = inspectElement(at: axPoint, screenBounds: bounds)
-        for (k, v) in axInfo { evt[k] = v }
+        if AXIsProcessTrusted() {
+            let mouseLoc = NSEvent.mouseLocation
+            let bounds = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1280, height: 720)
+            // Flip AppKit bottom-left Y to Quartz top-left Y for AX lookup
+            let axPoint = CGPoint(x: mouseLoc.x, y: bounds.height - mouseLoc.y)
+            let axInfo = inspectElement(at: axPoint, screenBounds: bounds)
+            for (k, v) in axInfo { evt[k] = v }
+        } else {
+            evt["elementRole"] = "unknown"
+            evt["confidence"] = 0.25
+            evt["isSecureField"] = false
+        }
         #endif
         emit(evt)
     case "capture.stop":

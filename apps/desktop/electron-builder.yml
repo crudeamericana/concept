@@ -50,6 +50,8 @@ win:
       to: bin/win32-${arch}
       filter:
         - "**/*"
+        - "!**/*.pdb"
+        - "!**/*.tmp"
   target:
     - target: nsis
       arch:

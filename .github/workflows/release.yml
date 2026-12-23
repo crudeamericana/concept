@@ -54,6 +54,46 @@ jobs:
         working-directory: apps/desktop
         run: node scripts/fetch-ffmpeg.mjs win32-x64
 
+      - name: Setup .NET 8 SDK (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build & Smoke-Test macOS Guide Helpers (x86_64 + arm64)
+        if: startsWith(matrix.os, 'macos-')
+        shell: bash
+        run: |
+          cd apps/desktop/native/guide-helper-macos
+          swift build -c release --arch x86_64
+          swift build -c release --arch arm64
+          mkdir -p ../../resources/bin/darwin-x64 ../../resources/bin/darwin-arm64
+          cp .build/x86_64-apple-macosx/release/yarn-guide-helper ../../resources/bin/darwin-x64/yarn-guide-helper
+          cp .build/arm64-apple-macosx/release/yarn-guide-helper ../../resources/bin/darwin-arm64/yarn-guide-helper
+          chmod +x ../../resources/bin/darwin-x64/yarn-guide-helper ../../resources/bin/darwin-arm64/yarn-guide-helper
+          file ../../resources/bin/darwin-x64/yarn-guide-helper ../../resources/bin/darwin-arm64/yarn-guide-helper
+          cd ../..
+          node scripts/smoke-test-guide-helper.mjs resources/bin/darwin-x64/yarn-guide-helper
+
+      - name: Build & Smoke-Test Windows Guide Helper (win32-x64)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          cd apps/desktop/native/guide-helper-win
+          dotnet publish -c Release -r win-x64 --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:EnableCompressionInSingleFile=true \
+            -p:DebugType=none \
+            -o ../../resources/bin/win32-x64
+          ls -lh ../../resources/bin/win32-x64
+          if [ -n "$(find ../../resources/bin/win32-x64 -iname '*.pdb' -print -quit)" ]; then
+            echo "ERROR: unexpected .pdb files found in win32-x64 output"
+            exit 1
+          fi
+          cd ../..
+          node scripts/smoke-test-guide-helper.mjs resources/bin/win32-x64/yarn-guide-helper.exe
+
       - name: Package macOS Installer (.dmg + .zip)
         if: startsWith(matrix.os, 'macos-')
         working-directory: apps/desktop

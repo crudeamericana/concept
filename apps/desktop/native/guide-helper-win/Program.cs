@@ -1,4 +1,3 @@
-using System.Text.Json;
 using System.Text.Json.Nodes;
 
 // Windows Guide Mode capture helper (protocol v1, JSONL over stdin/stdout).
@@ -48,7 +47,7 @@ while ((line = Console.In.ReadLine()) != null)
         continue;
     }
 
-    var type = msg?["type"]?.GetValue<string>() ?? "";
+    var type = (msg?["type"] as JsonValue)?.TryGetValue<string>(out var t) == true ? t : "";
     switch (type)
     {
         case "permissions.check":
@@ -67,7 +66,7 @@ while ((line = Console.In.ReadLine()) != null)
             break;
 
         case "capture.start":
-            activeSessionId = msg?["sessionId"]?.GetValue<string>();
+            activeSessionId = (msg?["sessionId"] as JsonValue)?.TryGetValue<string>(out var sid) == true ? sid : null;
             paused = false;
             seq = 0;
             sessionStartMs = NowMs();

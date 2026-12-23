@@ -1,0 +1,112 @@
+name: Native Guide Helpers
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/desktop/native/**"
+      - "apps/desktop/scripts/smoke-test-guide-helper.mjs"
+      - ".github/workflows/native-helpers.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/desktop/native/**"
+      - "apps/desktop/scripts/smoke-test-guide-helper.mjs"
+      - ".github/workflows/native-helpers.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-smoke-test:
+    name: Build & Smoke-Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup .NET 8 SDK (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build macOS Guide Helpers (x86_64 + arm64)
+        if: startsWith(matrix.os, 'macos-')
+        shell: bash
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          swift --version
+          cd apps/desktop/native/guide-helper-macos
+          swift build -c release --arch x86_64
+          swift build -c release --arch arm64
+          mkdir -p ../../resources/bin/darwin-x64 ../../resources/bin/darwin-arm64
+          cp .build/x86_64-apple-macosx/release/yarn-guide-helper ../../resources/bin/darwin-x64/yarn-guide-helper
+          cp .build/arm64-apple-macosx/release/yarn-guide-helper ../../resources/bin/darwin-arm64/yarn-guide-helper
+          chmod +x ../../resources/bin/darwin-x64/yarn-guide-helper ../../resources/bin/darwin-arm64/yarn-guide-helper
+          file ../../resources/bin/darwin-x64/yarn-guide-helper
+          file ../../resources/bin/darwin-arm64/yarn-guide-helper
+          ls -lh ../../resources/bin/darwin-x64/yarn-guide-helper ../../resources/bin/darwin-arm64/yarn-guide-helper
+
+      - name: Smoke-test macOS Guide Helper (host arch x86_64)
+        if: startsWith(matrix.os, 'macos-')
+        working-directory: apps/desktop
+        shell: bash
+        run: node scripts/smoke-test-guide-helper.mjs resources/bin/darwin-x64/yarn-guide-helper
+
+      - name: Upload macOS Guide Helper artifacts
+        if: startsWith(matrix.os, 'macos-')
+        uses: actions/upload-artifact@v4
+        with:
+          name: yarn-guide-helper-macos
+          path: |
+            apps/desktop/resources/bin/darwin-x64/yarn-guide-helper
+            apps/desktop/resources/bin/darwin-arm64/yarn-guide-helper
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build Windows Guide Helper (win32-x64 self-contained)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          dotnet --info
+          cd apps/desktop/native/guide-helper-win
+          dotnet publish -c Release -r win-x64 --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:EnableCompressionInSingleFile=true \
+            -p:DebugType=none \
+            -o ../../resources/bin/win32-x64
+          ls -lh ../../resources/bin/win32-x64
+          if [ -n "$(find ../../resources/bin/win32-x64 -iname '*.pdb' -print -quit)" ]; then
+            echo "ERROR: unexpected .pdb files found in win32-x64 output"
+            exit 1
+          fi
+
+      - name: Smoke-test Windows Guide Helper (win32-x64)
+        if: matrix.os == 'windows-latest'
+        working-directory: apps/desktop
+        shell: bash
+        run: node scripts/smoke-test-guide-helper.mjs resources/bin/win32-x64/yarn-guide-helper.exe
+
+      - name: Upload Windows Guide Helper artifacts
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: yarn-guide-helper-win32-x64
+          path: apps/desktop/resources/bin/win32-x64/yarn-guide-helper.exe
+          if-no-files-found: error
+          retention-days: 14
