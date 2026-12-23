@@ -89,10 +89,17 @@ jobs:
             -p:IncludeNativeLibrariesForSelfExtract=true \
             -p:EnableCompressionInSingleFile=true \
             -p:DebugType=none \
+            -p:DebugSymbols=false \
             -o ../../resources/bin/win32-x64
           ls -lh ../../resources/bin/win32-x64
           if [ -n "$(find ../../resources/bin/win32-x64 -iname '*.pdb' -print -quit)" ]; then
             echo "ERROR: unexpected .pdb files found in win32-x64 output"
+            exit 1
+          fi
+          win_entries=$(find ../../resources/bin/win32-x64 -mindepth 1 | wc -l | tr -d ' ')
+          if [ "$win_entries" -ne 1 ] || [ ! -f ../../resources/bin/win32-x64/yarn-guide-helper.exe ]; then
+            echo "ERROR: expected strictly 1 file (yarn-guide-helper.exe) in win32-x64 output, found $win_entries entries"
+            find ../../resources/bin/win32-x64 -mindepth 1 -ls
             exit 1
           fi
 

@@ -131,19 +131,27 @@ async function runSmokeTest() {
     resolveClose(closeInfo);
   });
 
-  function nextEvent(label) {
-    if (fatalError) return Promise.reject(fatalError);
-    if (eventQueue.length > 0) return Promise.resolve(eventQueue.shift());
-    if (closed) {
-      return Promise.reject(
-        new Error(
+  async function nextEvent(label) {
+    while (true) {
+      let evt;
+      if (fatalError) throw fatalError;
+      if (eventQueue.length > 0) {
+        evt = eventQueue.shift();
+      } else if (closed) {
+        throw new Error(
           `Helper closed before emitting ${label} (code=${closeInfo?.code}, signal=${closeInfo?.signal})`
-        )
-      );
+        );
+      } else {
+        evt = await new Promise((resolve, reject) => {
+          pendingWaiter = { resolve, reject };
+        });
+      }
+      if (evt.type === 'warning' && label !== 'warning') {
+        console.log(`[smoke] skipping warning: ${JSON.stringify(evt)}`);
+        continue;
+      }
+      return evt;
     }
-    return new Promise((resolve, reject) => {
-      pendingWaiter = { resolve, reject };
-    });
   }
 
   function send(cmd) {

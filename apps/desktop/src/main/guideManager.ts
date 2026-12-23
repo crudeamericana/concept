@@ -143,7 +143,9 @@ export class GuideManager {
     const id = makeGuideId();
     const dir = this.getGuideDir(id);
     const stepsDir = path.join(dir, 'steps');
+    const tmpDir = path.join(dir, '.tmp');
     await mkdir(stepsDir, { recursive: true });
+    await mkdir(tmpDir, { recursive: true });
 
     const session: ActiveSession = {
       id,
@@ -171,6 +173,7 @@ export class GuideManager {
       mode: session.mode,
       excludedApps,
       autoRedact: session.autoRedact,
+      outputDir: tmpDir,
     });
 
     this.emitState();
@@ -412,6 +415,8 @@ export class GuideManager {
     });
 
     await this.save(doc);
+
+    await rm(path.join(session.dir, '.tmp'), { recursive: true, force: true });
 
     this.active = null;
     this.phase = 'idle';

@@ -11,6 +11,8 @@ import type {
   NormRect,
 } from '@yarn/shared';
 
+const PERMISSIONS_CHECK_TIMEOUT_MS = 5000;
+
 export interface GuideHelperOcrBlock {
   text: string;
   box: NormRect;
@@ -80,6 +82,7 @@ export function resolveNativeGuideHelperPath(resourcesRoot?: string): string | n
 export interface GuideHelperClientOptions {
   resourcesRoot?: string;
   forceMock?: boolean;
+  permissionsTimeoutMs?: number;
   /** Optional screenshot callback used by mock helper during manual steps */
   onMockCaptureFrame?: (sessionId: string, seq: number) => Promise<{
     localPath: string;
@@ -96,6 +99,7 @@ export interface GuideHelperClientOptions {
 export class GuideHelperClient extends EventEmitter {
   private readonly binaryPath: string | null;
   private readonly forceMock: boolean;
+  private readonly permissionsTimeoutMs: number;
   private readonly onMockCaptureFrame?: GuideHelperClientOptions['onMockCaptureFrame'];
   private child: ChildProcessWithoutNullStreams | null = null;
   private rl: readline.Interface | null = null;
@@ -104,13 +108,27 @@ export class GuideHelperClient extends EventEmitter {
   private mockStartMs = 0;
   private mockPaused = false;
   private lastPermissions: GuidePermissionStatus;
+  private permissionWaiters: Array<{
+    resolve: (status: GuidePermissionStatus) => void;
+    timer: NodeJS.Timeout;
+  }> = [];
 
   constructor(options: GuideHelperClientOptions = {}) {
     super();
     this.forceMock = Boolean(options.forceMock);
+    this.permissionsTimeoutMs = options.permissionsTimeoutMs ?? PERMISSIONS_CHECK_TIMEOUT_MS;
     this.onMockCaptureFrame = options.onMockCaptureFrame;
     this.binaryPath = this.forceMock ? null : resolveNativeGuideHelperPath(options.resourcesRoot);
     this.lastPermissions = this.buildDefaultPermissions();
+  }
+
+  private resolvePermissionWaiters(): void {
+    const waiters = this.permissionWaiters;
+    this.permissionWaiters = [];
+    for (const waiter of waiters) {
+      clearTimeout(waiter.timer);
+      waiter.resolve({ ...this.lastPermissions });
+    }
   }
 
   get mode(): 'native' | 'mock' {
@@ -146,6 +164,12 @@ export class GuideHelperClient extends EventEmitter {
       if (!trimmed) return;
       try {
         const evt = JSON.parse(trimmed) as GuideHelperEvent;
+        if (evt.type === 'ready' && typeof evt.ocrAvailable === 'boolean') {
+          this.lastPermissions = {
+            ...this.lastPermissions,
+            ocrAvailable: evt.ocrAvailable,
+          };
+        }
         if (evt.type === 'permissions.status') {
           this.lastPermissions = {
             ...this.lastPermissions,
@@ -158,6 +182,7 @@ export class GuideHelperClient extends EventEmitter {
               evt.accessibility === 'granted' &&
               (process.platform !== 'darwin' || evt.inputMonitoring !== 'denied'),
           };
+          this.resolvePermissionWaiters();
         }
         this.emit('event', evt);
       } catch {
@@ -173,6 +198,7 @@ export class GuideHelperClient extends EventEmitter {
       this.rl?.close();
       this.rl = null;
       this.child = null;
+      this.resolvePermissionWaiters();
     });
 
     proc.on('error', (err) => {
@@ -182,6 +208,7 @@ export class GuideHelperClient extends EventEmitter {
         message: err.message,
         fatal: true,
       } satisfies GuideHelperEvent);
+      this.resolvePermissionWaiters();
     });
 
     return true;
@@ -207,8 +234,17 @@ export class GuideHelperClient extends EventEmitter {
     }
 
     if (this.ensureNativeProcess()) {
-      this.sendCommand({ type: 'permissions.check' });
-      await new Promise((resolve) => setTimeout(resolve, 120));
+      return new Promise<GuidePermissionStatus>((resolve) => {
+        const waiter = {
+          resolve,
+          timer: setTimeout(() => {
+            this.permissionWaiters = this.permissionWaiters.filter((w) => w !== waiter);
+            resolve({ ...this.lastPermissions });
+          }, this.permissionsTimeoutMs),
+        };
+        this.permissionWaiters.push(waiter);
+        this.sendCommand({ type: 'permissions.check' });
+      });
     }
     return { ...this.lastPermissions };
   }
@@ -224,6 +260,7 @@ export class GuideHelperClient extends EventEmitter {
     mode: 'window' | 'display';
     excludedApps: string[];
     autoRedact: boolean;
+    outputDir?: string;
   }): Promise<void> {
     this.activeSessionId = options.sessionId;
     this.mockSeq = 0;
@@ -237,6 +274,7 @@ export class GuideHelperClient extends EventEmitter {
         mode: options.mode,
         excludedApps: options.excludedApps,
         redactPatterns: options.autoRedact,
+        ...(options.outputDir ? { outputDir: options.outputDir } : {}),
       });
       return;
     }
@@ -331,6 +369,7 @@ export class GuideHelperClient extends EventEmitter {
   }
 
   dispose(): void {
+    this.resolvePermissionWaiters();
     this.rl?.close();
     this.rl = null;
     if (this.child && !this.child.killed) {
