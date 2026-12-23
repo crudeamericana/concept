@@ -139,6 +139,22 @@ export const GuideDocumentSchema = z.object({
 });
 export type GuideDocument = z.infer<typeof GuideDocumentSchema>;
 
+export const InitGuideRequestSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  summary: z.string().trim().max(500).optional(),
+  stepCount: z.number().int().min(0).max(500),
+  storageTier: z.enum(['free', 'paid']).default('free'),
+  linkedVideoId: z.string().trim().min(4).max(32).optional(),
+});
+export type InitGuideRequest = z.infer<typeof InitGuideRequestSchema>;
+
+export const CreateGuideCommentRequestSchema = z.object({
+  authorName: z.string().trim().min(1).max(80),
+  body: z.string().trim().min(1).max(2000),
+  stepId: z.string().trim().min(1).max(64).optional(),
+});
+export type CreateGuideCommentRequest = z.infer<typeof CreateGuideCommentRequestSchema>;
+
 export type GuideExportFormat = 'markdown' | 'html' | 'pdf';
 
 export interface GuideExportResult {

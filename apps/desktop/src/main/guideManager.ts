@@ -64,6 +64,7 @@ interface ActiveSession {
   autoRedact: boolean;
   title?: string;
   steps: GuideStep[];
+  stepIdBySeq: Map<number, string>;
   lastWarning: string | null;
 }
 
@@ -155,6 +156,7 @@ export class GuideManager {
       autoRedact: options.autoRedact ?? true,
       title: options.title?.trim() || undefined,
       steps: [],
+      stepIdBySeq: new Map(),
       lastWarning: null,
     };
     this.active = session;
@@ -233,7 +235,8 @@ export class GuideManager {
     }
 
     if (evt.type === 'step.afterFrame' && evt.sessionId === session.id) {
-      const target = session.steps[evt.seq - 1];
+      const targetId = session.stepIdBySeq.get(evt.seq);
+      const target = targetId ? session.steps.find((s) => s.id === targetId) : undefined;
       if (target && target.screenshot && existsSync(evt.afterFramePath)) {
         const ext = path.extname(evt.afterFramePath) || '.webp';
         const rel = `steps/${String(evt.seq).padStart(4, '0')}-after${ext}`;
@@ -367,6 +370,7 @@ export class GuideManager {
         if (candidate.screenshot) {
           prev.screenshot = prev.screenshot ?? candidate.screenshot;
         }
+        session.stepIdBySeq.set(raw.seq, prev.id);
         return prev;
       }
       return null;
@@ -374,6 +378,7 @@ export class GuideManager {
 
     candidate.hiddenAsLowConfidence = decision.hiddenAsLowConfidence;
     session.steps.push(candidate);
+    session.stepIdBySeq.set(raw.seq, candidate.id);
     return candidate;
   }
 
@@ -450,6 +455,7 @@ export class GuideManager {
   async save(doc: GuideDocument): Promise<LocalGuideSummary> {
     const validated = GuideDocumentSchema.parse({
       ...doc,
+      title: doc.title.trim() || 'Untitled Guide',
       updatedAt: Date.now(),
     });
 

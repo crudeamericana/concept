@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -107,6 +107,7 @@ async function prepareExportImages(
   redactionsApplied: number;
 }> {
   const assetsDir = path.join(guideDir, 'exports', 'assets');
+  await rm(assetsDir, { recursive: true, force: true });
   await mkdir(assetsDir, { recursive: true });
 
   const ffmpegBin = resolveFfmpegBinary(resourcesRoot);

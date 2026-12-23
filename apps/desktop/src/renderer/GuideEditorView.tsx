@@ -27,9 +27,19 @@ export function GuideEditorView({
   onSaved,
 }: GuideEditorViewProps) {
   const api = window.yarn!.guides;
-  const [doc, setDoc] = useState<GuideDocument>(initialGuide);
-  const [past, setPast] = useState<GuideDocument[]>([]);
-  const [future, setFuture] = useState<GuideDocument[]>([]);
+  const [history, setHistory] = useState<{
+    doc: GuideDocument;
+    past: GuideDocument[];
+    future: GuideDocument[];
+  }>({
+    doc: initialGuide,
+    past: [],
+    future: [],
+  });
+  const doc = history.doc;
+  const past = history.past;
+  const future = history.future;
+
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -37,35 +47,61 @@ export function GuideEditorView({
   const [showPossibleExtra, setShowPossibleExtra] = useState(false);
 
   const isFirstRender = useRef(true);
+  const dirtyRef = useRef(false);
+  const latestDocRef = useRef(doc);
+  latestDocRef.current = doc;
 
   const applyChange = useCallback((updater: (prev: GuideDocument) => GuideDocument) => {
-    setDoc((prev) => {
-      const next = updater(prev);
-      setPast((p) => [...p.slice(-39), prev]);
-      setFuture([]);
-      return next;
+    dirtyRef.current = true;
+    setHistory((prev) => {
+      const nextDoc = updater(prev.doc);
+      if (nextDoc === prev.doc) return prev;
+      return {
+        doc: nextDoc,
+        past: [...prev.past.slice(-39), prev.doc],
+        future: [],
+      };
     });
   }, []);
 
   const undo = useCallback(() => {
-    setPast((prevPast) => {
-      const previous = prevPast[prevPast.length - 1];
-      if (!previous) return prevPast;
-      setFuture((f) => [doc, ...f.slice(0, 39)]);
-      setDoc(previous);
-      return prevPast.slice(0, -1);
+    dirtyRef.current = true;
+    setHistory((prev) => {
+      const previous = prev.past[prev.past.length - 1];
+      if (!previous) return prev;
+      return {
+        doc: previous,
+        past: prev.past.slice(0, -1),
+        future: [prev.doc, ...prev.future.slice(0, 39)],
+      };
     });
-  }, [doc]);
+  }, []);
 
   const redo = useCallback(() => {
-    setFuture((prevFuture) => {
-      const next = prevFuture[0];
-      if (!next) return prevFuture;
-      setPast((p) => [...p.slice(-39), doc]);
-      setDoc(next);
-      return prevFuture.slice(1);
+    dirtyRef.current = true;
+    setHistory((prev) => {
+      const next = prev.future[0];
+      if (!next) return prev;
+      return {
+        doc: next,
+        past: [...prev.past.slice(-39), prev.doc],
+        future: prev.future.slice(1),
+      };
     });
-  }, [doc]);
+  }, []);
+
+  const persistNow = useCallback(
+    async (target: GuideDocument) => {
+      const normalized: GuideDocument = {
+        ...target,
+        title: target.title.trim() || 'Untitled Guide',
+      };
+      dirtyRef.current = false;
+      await api.save(normalized);
+      onSaved?.(normalized);
+    },
+    [api, onSaved]
+  );
 
   // Keyboard undo/redo
   useEffect(() => {
@@ -93,11 +129,10 @@ export function GuideEditorView({
     }
     setSaveStatus('saving');
     const timer = window.setTimeout(() => {
-      void api
-        .save(doc)
+      void persistNow(doc)
         .then(() => {
           setSaveStatus('saved');
-          onSaved?.(doc);
+          setError(null);
         })
         .catch((err) => {
           setSaveStatus('error');
@@ -105,7 +140,33 @@ export function GuideEditorView({
         });
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [api, doc, onSaved]);
+  }, [doc, persistNow]);
+
+  // Flush pending edits if component unmounts before debounce expires
+  useEffect(() => {
+    return () => {
+      if (dirtyRef.current) {
+        const snapshot: GuideDocument = {
+          ...latestDocRef.current,
+          title: latestDocRef.current.title.trim() || 'Untitled Guide',
+        };
+        dirtyRef.current = false;
+        void api.save(snapshot).catch(() => undefined);
+      }
+    };
+  }, [api]);
+
+  const handleBack = useCallback(async () => {
+    if (dirtyRef.current) {
+      try {
+        await persistNow(latestDocRef.current);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not save before leaving.');
+        return;
+      }
+    }
+    onBack();
+  }, [onBack, persistNow]);
 
   const visibleSteps = useMemo(
     () => doc.steps.filter((s) => !s.hiddenAsLowConfidence),
@@ -128,12 +189,22 @@ export function GuideEditorView({
     applyChange((prev) => {
       const idx = prev.steps.findIndex((s) => s.id === stepId);
       if (idx === -1) return prev;
-      const targetIdx = idx + direction;
+      // Skip hidden low-confidence steps so visible Up/Down always swaps visible steps
+      let targetIdx = idx + direction;
+      while (
+        targetIdx >= 0 &&
+        targetIdx < prev.steps.length &&
+        prev.steps[targetIdx]?.hiddenAsLowConfidence
+      ) {
+        targetIdx += direction;
+      }
       if (targetIdx < 0 || targetIdx >= prev.steps.length) return prev;
       const nextSteps = [...prev.steps];
-      const moved = nextSteps.splice(idx, 1)[0];
-      if (!moved) return prev;
-      nextSteps.splice(targetIdx, 0, moved);
+      const fromItem = nextSteps[idx];
+      const toItem = nextSteps[targetIdx];
+      if (!fromItem || !toItem) return prev;
+      nextSteps[idx] = toItem;
+      nextSteps[targetIdx] = fromItem;
       return { ...prev, steps: nextSteps };
     });
   }
@@ -239,7 +310,7 @@ export function GuideEditorView({
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <button type="button" className="yarn-btn" onClick={onBack}>
+            <button type="button" className="yarn-btn" onClick={() => void handleBack()}>
               ← Guides
             </button>
             <button type="button" className="yarn-btn" disabled={past.length === 0} onClick={undo}>

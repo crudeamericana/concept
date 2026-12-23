@@ -28,6 +28,7 @@ import {
   sendMagicLinkEmail,
   sha256Hex,
 } from './auth.js';
+import { registerGuideRoutes } from './guidesRoutes.js';
 import {
   createR2PresignedPutUrl,
   signWorkerUploadToken,
@@ -1491,6 +1492,8 @@ export function createApp() {
 
     return c.json({ ok: true, id: reportId }, 201);
   });
+
+  registerGuideRoutes(app, limiter);
 
   return app;
 }

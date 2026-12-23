@@ -71,3 +71,29 @@ export interface ReactionRow {
   viewer_fingerprint: string;
   created_at: number;
 }
+
+export interface GuideRow {
+  id: string;
+  owner_user_id: string | null;
+  owner_device_hash: string;
+  title: string;
+  summary: string;
+  step_count: number;
+  storage_tier: 'free' | 'paid' | 'byo';
+  manifest_url: string;
+  thumbnail_url: string | null;
+  r2_prefix: string | null;
+  linked_video_id: string | null;
+  status: 'uploading' | 'active' | 'expired' | 'deleted';
+  expires_at: number | null;
+  created_at: number;
+}
+
+export interface GuideCommentRow {
+  id: string;
+  guide_id: string;
+  step_id: string | null;
+  author_name: string;
+  body: string;
+  created_at: number;
+}

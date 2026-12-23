@@ -10,6 +10,7 @@ import {
   type PublicVideoPayload,
   type Transcript,
 } from '@yarn/shared';
+import { GuideViewer } from './GuideViewer.js';
 import { computeMarkerPercent, formatTimeMs, transcriptToWebVtt } from './viewerUtils.js';
 import { YarnIcon } from './YarnIcon.js';
 
@@ -31,6 +32,11 @@ function safeSetStorage(key: string, value: string): void {
   }
 }
 
+function getGuideIdFromPath(): string | null {
+  const m = /^\/g\/([A-Za-z0-9_-]{8,16})\/?$/.exec(window.location.pathname);
+  return m?.[1] ?? null;
+}
+
 function getVideoIdFromPath(): string | null {
   const seg = window.location.pathname.replace(/^\/+|\/+$/g, '');
   return seg.length >= 8 ? seg : null;
@@ -41,9 +47,18 @@ function clampMarkerPercent(pct: number): number {
 }
 
 export function App() {
-  const videoId = getVideoIdFromPath();
+  const guideId = getGuideIdFromPath();
   const apiBase =
     (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
+
+  if (guideId) {
+    return <GuideViewer guideId={guideId} apiBase={apiBase} />;
+  }
+  return <VideoViewer apiBase={apiBase} />;
+}
+
+function VideoViewer({ apiBase }: { apiBase: string }) {
+  const videoId = getVideoIdFromPath();
 
   const [video, setVideo] = useState<PublicVideoPayload | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
