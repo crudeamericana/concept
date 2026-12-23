@@ -51,6 +51,13 @@ jobs:
         if: env.CF_TOKEN_READY == 'true'
         run: pnpm --filter @yarn/shared build && pnpm --filter @yarn/web build
 
+      - name: Apply D1 migrations (remote)
+        if: env.CF_TOKEN_READY == 'true'
+        working-directory: apps/api
+        env:
+          CI: "true"
+        run: pnpm exec wrangler d1 migrations apply yarn-db --remote
+
       - name: Deploy yarn-api Worker
         if: env.CF_TOKEN_READY == 'true'
         working-directory: apps/api

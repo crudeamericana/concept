@@ -38,6 +38,7 @@ mac:
     NSCameraUsageDescription: Yarn uses your camera for the optional draggable webcam bubble during screen recordings.
     NSMicrophoneUsageDescription: Yarn uses your microphone to narrate screen recordings.
     NSScreenCaptureUsageDescription: Yarn captures your selected display, window, or region locally on your Mac.
+    NSAccessibilityUsageDescription: Yarn Guide Mode reads the clicked button or control label locally to write step-by-step guides. Password fields are never read.
 
 dmg:
   sign: false

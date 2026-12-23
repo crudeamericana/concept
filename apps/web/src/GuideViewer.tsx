@@ -231,7 +231,13 @@ export function GuideViewer({ guideId, apiBase }: GuideViewerProps) {
                       </a>
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div style={{ fontSize: 16, fontWeight: 500 }}>
-                          {step.instruction.replace(/\*\*/g, '')}
+                          {step.instruction.split(/(\*\*[^*\n]+\*\*)/g).map((part, i) =>
+                            part.startsWith('**') && part.endsWith('**') && part.length > 4 ? (
+                              <strong key={i}>{part.slice(2, -2)}</strong>
+                            ) : (
+                              <span key={i}>{part}</span>
+                            )
+                          )}
                         </div>
                         {(step.appName || safeUrl) && (
                           <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
