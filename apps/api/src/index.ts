@@ -172,10 +172,14 @@ export default {
         .run();
     }
 
-    // 4. Prune expired magic links & expired sessions so D1 tables stay lean
+    // 4. Prune expired magic links, expired sessions, and old Stripe event records so D1 tables stay lean
+    const stripeEventCutoff = now - 90 * 24 * 60 * 60 * 1000;
     await env.DB.prepare('DELETE FROM magic_links WHERE expires_at <= ? OR used_at IS NOT NULL')
       .bind(now)
       .run();
     await env.DB.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(now).run();
+    await env.DB.prepare('DELETE FROM stripe_events WHERE processed_at < ?')
+      .bind(stripeEventCutoff)
+      .run();
   },
 };

@@ -86,7 +86,7 @@ flowchart LR
   - Optional system audio captured via Electron's `setDisplayMediaRequestHandler` using native loopback (`ScreenCaptureKit` on macOS 13+, `WASAPI` loopback on Windows).
   - Record mic and system audio into separate tracks so **Audio Cleanup** can denoise the microphone track without distorting system audio.
 - **Pause/Resume & Crash Safety**:
-  - Write recording chunks sequentially to disk in a crash-safe container (`.mkv` or fragmented `.mp4`) under `<AppData>/FreeLoom/recordings/<recording_id>/raw/`.
+  - Write recording chunks sequentially to disk in a crash-safe container (`.mkv` or fragmented `.mp4`) under `<AppData>/Yarn/recordings/<recording_id>/raw/`.
   - Pausing cleanly finalizes segment `N` and resuming starts segment `N+1`; on stop, segments are concatenated losslessly into the master local recording.
   - On startup, a recovery check detects incomplete raw segments from any prior crash and offers one-click recovery.
 
@@ -94,7 +94,7 @@ flowchart LR
 Each recording lives in its own local directory:
 
 ```text
-<AppData>/FreeLoom/recordings/<recording_id>/
+<AppData>/Yarn/recordings/<recording_id>/
   ├── raw/                  # Original capture file(s) (never overwritten)
   ├── project.json          # Non-destructive Edit Decision List (EDL): trims, cuts, speed
   ├── transcript.json       # Word-level timestamps + filler/pause markers (if run)
@@ -102,7 +102,7 @@ Each recording lives in its own local directory:
   └── export.mp4            # Cached final H.264/AAC faststart MP4 ready for upload
 ```
 
-Local metadata index uses **SQLite (`better-sqlite3`)**:
+Local metadata index uses **SQLite (`node:sqlite`)**:
 - `recordings`: `id`, `title`, `created_at`, `updated_at`, `duration_ms`, `width`, `height`, `fps`, `local_path`, `size_bytes`, `has_transcript`, `edl_hash`
 - `shares`: `recording_id`, `share_id` (public short hash), `storage_tier` (`free` | `paid` | `byo`), `status` (`uploading` | `active` | `expiring_soon` | `expired` | `deleted`), `share_url`, `media_url`, `expires_at`, `uploaded_at`, `remote_key`
 - `ai_models`: `model_id`, `kind` (`stt` | `denoise` | `title`), `version`, `sha256`, `local_path`, `size_bytes`, `installed_at`
@@ -151,8 +151,8 @@ No AI models are bundled in the base installer (keeping initial download lean). 
 Choosing Cloudflare Workers + D1 alongside R2 minimizes operational complexity and keeps fixed costs near zero:
 - **Zero-egress R2**: Viewers stream video directly from an R2 Custom Domain (`media.<domain>`) over HTTP byte-range requests with **$0 egress fees** and unguessable object keys (`v/<video_id>/<random_token>.mp4`).
 - **Two R2 buckets with strict lifecycle rules**:
-  - `freeloom-free`: R2 Object Lifecycle Rule automatically deletes objects after **45 days** (configurable within the 30–60 day spec window) AND **aborts incomplete multipart uploads after 24 hours** (preventing orphaned upload storage charges).
-  - `freeloom-paid`: Permanent retention while subscribed (plus a **30-day grace period** on cancellation), with the same **24-hour abort incomplete multipart upload** rule.
+  - `yarn-free`: R2 Object Lifecycle Rule automatically deletes objects after **45 days** (configurable within the 30–60 day spec window) AND **aborts incomplete multipart uploads after 24 hours** (preventing orphaned upload storage charges).
+  - `yarn-paid`: Permanent retention while subscribed (plus a **30-day grace period** on cancellation), with the same **24-hour abort incomplete multipart upload** rule.
 - **Cloudflare D1 (SQLite at the edge)**: Stores video metadata, share hashes, thumbnail/transcript URLs, comments, reactions, optional user accounts, and Stripe subscription state.
 
 ### 5.2 Core Data Model (D1)
@@ -220,7 +220,7 @@ CREATE TABLE reactions (
    - **Paid tier**: valid auth token + active `$10/mo` subscription, `height <= 1440` (2K), fair-use single-file cap (`2 GB`) and account fair-use ceiling (`storage_used_bytes <= 250 GB` soft cap).
 3. Worker creates (or reactivates) the `videos` row (`status = 'uploading'`), assigns a 10–12 char URL-safe NanoID (~60–72 bits of entropy), and returns:
    - `shareUrl`: `https://v.<domain>/<id>` (available immediately so link + QR can be copied while upload finishes).
-   - Presigned multipart upload URLs directly to `freeloom-free` or `freeloom-paid` R2 bucket, plus presigned PUTs for `thumbnail.jpg` (~40 KB) and optional `transcript.json`.
+   - Presigned multipart upload URLs directly to `yarn-free` or `yarn-paid` R2 bucket, plus presigned PUTs for `thumbnail.jpg` (~40 KB) and optional `transcript.json`.
 4. Desktop uploads `thumbnail.jpg` first (fast, enables instant unfurls), then streams MP4 parts directly to R2 with progress bar & retry.
 5. Desktop calls `POST /api/v1/videos/<id>/complete` → Worker verifies the R2 object via `HEAD`, checks actual byte size against the tier cap (deleting oversized objects immediately), updates `storage_used_bytes` for paid accounts, and flips `status = 'active'`.
 

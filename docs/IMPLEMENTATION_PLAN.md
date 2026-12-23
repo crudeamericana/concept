@@ -47,7 +47,7 @@ concept/
   - Audio controls: mic selector, live level meter, mute toggle, optional system audio toggle.
   - Countdown (3-2-1), Pause / Resume (crash-safe segmented local write), Restart, Stop.
 - **Local Library**:
-  - SQLite (`better-sqlite3`) persistence + `<AppData>/FreeLoom/recordings/<id>/` storage layout.
+  - SQLite (`node:sqlite`) persistence + `<AppData>/Yarn/recordings/<id>/` storage layout.
   - Auto-generated thumbnail + local playback preview.
   - Library view with search, rename, reveal in Finder/Explorer, delete, and status badge (`Local only`).
 - **Exit criteria**: User can record, pause/resume, stop, and immediately replay and manage recordings in the local library.
@@ -64,7 +64,7 @@ concept/
   - `DELETE /api/v1/videos/:id` (authenticated by `owner_device_hash` or user session; deletes R2 object + marks deleted).
   - `GET /api/v1/videos/:id` (returns playback metadata, expiry/uploading state, comments, reactions).
   - `POST /api/v1/videos/:id/comments` & `POST /api/v1/videos/:id/reactions` (with IP rate limiting and XSS sanitization).
-  - R2 bucket `freeloom-free` configured with **45-day Object Lifecycle Rule** + **24-hour abort incomplete multipart uploads** rule + daily Worker cron to mark expired/abandoned rows in D1.
+  - R2 bucket `yarn-free` configured with **45-day Object Lifecycle Rule** + **24-hour abort incomplete multipart uploads** rule + daily Worker cron to mark expired/abandoned rows in D1.
 - **Desktop Share Flow**:
   - One-click **Share** → exports faststart MP4 (capped at 1080p for Free) → uploads `thumbnail.jpg` first, then multipart MP4 with progress & retry.
   - Instant hash link copied to clipboard immediately + QR code modal.
@@ -124,7 +124,7 @@ concept/
 - **Paid Hosting ($10/month)**:
   - Lightweight account sign-in (email magic link via Workers + Resend/Postmark) — optional for Free/BYO, used for Paid Hosting.
   - Stripe Checkout ($10/month recurring) + Stripe Customer Portal + webhook syncing `users.plan` (`paid` / 30-day `grace` / `free`) and `storage_used_bytes` in D1.
-  - Unlock `freeloom-paid` permanent R2 bucket (with 24h incomplete-multipart abort rule) and **2K (1440p)** export profile.
+  - Unlock `yarn-paid` permanent R2 bucket (with 24h incomplete-multipart abort rule) and **2K (1440p)** export profile.
   - Upgrade & exit paths: one-click "Move to Permanent (Paid or BYO)" for existing local/free videos, plus zero-breakage Paid → BYO migration during the 30-day cancellation grace period.
 - **Exit criteria**: User can configure their own R2/S3 bucket and publish a permanent link with $0 hitting our R2; another user can subscribe to the $10/mo plan and publish a permanent 2K video.
 

@@ -12,16 +12,8 @@ interface PagesContext {
 
 const GUIDE_ID_RE = /^[A-Za-z0-9_-]{8,16}$/;
 
-export async function onRequestGet(context: PagesContext): Promise<Response> {
-  const id = context.params.id;
-  if (!id || !GUIDE_ID_RE.test(id)) {
-    return context.next();
-  }
-
-  const assetUrl = new URL('/index.html', context.request.url);
-  const baseResponse = await context.env.ASSETS.fetch(new Request(assetUrl.toString()));
-
-  const headers = new Headers(baseResponse.headers);
+function buildSecurityHeaders(baseHeaders: Headers): Headers {
+  const headers = new Headers(baseHeaders);
   headers.delete('content-length');
   headers.delete('content-encoding');
   headers.delete('etag');
@@ -31,6 +23,23 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
     'Content-Security-Policy',
     "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; connect-src 'self' https:; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'self'"
   );
+  return headers;
+}
+
+async function handleRequest(context: PagesContext, isHead: boolean): Promise<Response> {
+  const id = context.params.id;
+  if (!id || !GUIDE_ID_RE.test(id)) {
+    return context.next();
+  }
+
+  const assetUrl = new URL('/index.html', context.request.url);
+  const baseResponse = await context.env.ASSETS.fetch(new Request(assetUrl.toString()));
+  const headers = buildSecurityHeaders(baseResponse.headers);
+
+  if (isHead) {
+    await baseResponse.body?.cancel();
+    return new Response(null, { status: baseResponse.status, headers });
+  }
 
   if (!context.env.API_BASE_URL) {
     return new Response(baseResponse.body, { status: baseResponse.status, headers });
@@ -70,4 +79,12 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
   }
 
   return new Response(html, { status: baseResponse.status, headers });
+}
+
+export async function onRequestGet(context: PagesContext): Promise<Response> {
+  return handleRequest(context, false);
+}
+
+export async function onRequestHead(context: PagesContext): Promise<Response> {
+  return handleRequest(context, true);
 }

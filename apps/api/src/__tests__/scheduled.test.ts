@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { resolveEffectiveUserPlan } from '../auth.js';
 import worker from '../index.js';
 import type { GuideRow, UserRow, VideoRow, WorkerEnv } from '../types.js';
 
@@ -45,6 +46,8 @@ function createScheduledEnv() {
   const guides = new Map<string, GuideRow>();
   const videos = new Map<string, VideoRow>();
   const users = new Map<string, UserRow>();
+  const stripeEvents = new Map<string, { id: string; type: string; processed_at: number }>();
+  const executedSql: string[] = [];
   const free = createPaginatedMockBucket(2);
   const paid = createPaginatedMockBucket(2);
 
@@ -54,6 +57,7 @@ function createScheduledEnv() {
         bind(...args: unknown[]) {
           return {
             async run() {
+              executedSql.push(sql);
               if (sql.includes("UPDATE guides SET status = 'expired' WHERE id = ? AND status = 'active'")) {
                 const g = guides.get(String(args[0]));
                 if (g && g.status === 'active') g.status = 'expired';
@@ -114,6 +118,15 @@ function createScheduledEnv() {
                   u.plan = 'free';
                   u.plan_expires_at = null;
                   u.storage_used_bytes = 0;
+                }
+                return { success: true };
+              }
+              if (sql.includes('DELETE FROM stripe_events WHERE processed_at < ?')) {
+                const cutoff = Number(args[0]);
+                for (const [evtId, evt] of stripeEvents.entries()) {
+                  if (evt.processed_at < cutoff) {
+                    stripeEvents.delete(evtId);
+                  }
                 }
                 return { success: true };
               }
@@ -195,7 +208,7 @@ function createScheduledEnv() {
     PAID_BUCKET: paid.bucket,
   } as WorkerEnv;
 
-  return { env, guides, videos, users, free, paid };
+  return { env, guides, videos, users, stripeEvents, executedSql, free, paid };
 }
 
 function makeGuide(overrides: Partial<GuideRow> & Pick<GuideRow, 'id'>): GuideRow {
@@ -396,5 +409,90 @@ describe('scheduled worker cleanup', () => {
     expect(videos.get('v1')?.status).toBe('expired');
     expect(guides.get('gp1')?.status).toBe('expired');
     expect(paid.store.size).toBe(0);
+  });
+
+  it('resolveEffectiveUserPlan enforces free in memory without mutating D1 so cron purges PAID_BUCKET', async () => {
+    const { env, guides, videos, users, executedSql, paid } = createScheduledEnv();
+    const now = Date.now();
+
+    const user: UserRow = {
+      id: 'u-grace-leak-check',
+      email: 'leak@example.com',
+      plan: 'grace',
+      stripe_customer_id: 'cus_leak',
+      stripe_subscription_id: 'sub_leak',
+      storage_used_bytes: 4096,
+      plan_expires_at: now - 5_000,
+      created_at: now - 60 * 86_400_000,
+    };
+    users.set(user.id, user);
+    videos.set('v-leak', {
+      id: 'v-leak',
+      owner_user_id: user.id,
+      owner_device_hash: 'c'.repeat(64),
+      title: 'Paid Video',
+      duration_ms: 1000,
+      width: 1920,
+      height: 1080,
+      size_bytes: 4096,
+      storage_tier: 'paid',
+      media_url: 'https://api.yarn.test/v-leak.mp4',
+      thumbnail_url: null,
+      r2_object_key: 'v/v-leak/tok.mp4',
+      transcript_url: null,
+      status: 'active',
+      expires_at: null,
+      created_at: now - 35 * 86_400_000,
+    });
+    guides.set(
+      'g-leak',
+      makeGuide({
+        id: 'g-leak',
+        owner_user_id: user.id,
+        storage_tier: 'paid',
+        status: 'active',
+        expires_at: null,
+      })
+    );
+    paid.store.add('v/v-leak/tok.mp4');
+    paid.store.add('guides/g-leak/manifest.json');
+
+    const effective = await resolveEffectiveUserPlan(env.DB, user, now);
+    expect(effective.plan).toBe('free');
+    expect(effective.plan_expires_at).toBeNull();
+    // D1 row must remain 'grace' and no UPDATE users query executed
+    expect(users.get(user.id)?.plan).toBe('grace');
+    expect(users.get(user.id)?.storage_used_bytes).toBe(4096);
+    expect(executedSql).toHaveLength(0);
+
+    // Subsequent daily cron sees the 'grace' row, purges PAID_BUCKET, resets bytes, and downgrades
+    await worker.scheduled({} as ScheduledController, env);
+    expect(users.get(user.id)?.plan).toBe('free');
+    expect(users.get(user.id)?.storage_used_bytes).toBe(0);
+    expect(videos.get('v-leak')?.status).toBe('expired');
+    expect(guides.get('g-leak')?.status).toBe('expired');
+    expect(paid.store.size).toBe(0);
+  });
+
+  it('prunes stripe_events older than 90 days while keeping recent events', async () => {
+    const { env, stripeEvents } = createScheduledEnv();
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+
+    stripeEvents.set('evt_old', {
+      id: 'evt_old',
+      type: 'checkout.session.completed',
+      processed_at: now - 91 * dayMs,
+    });
+    stripeEvents.set('evt_recent', {
+      id: 'evt_recent',
+      type: 'customer.subscription.updated',
+      processed_at: now - 10 * dayMs,
+    });
+
+    await worker.scheduled({} as ScheduledController, env);
+
+    expect(stripeEvents.has('evt_old')).toBe(false);
+    expect(stripeEvents.has('evt_recent')).toBe(true);
   });
 });

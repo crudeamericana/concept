@@ -440,15 +440,18 @@ export function createApp() {
     if (user.plan === 'paid') {
       return c.json({ error: 'You already have an active Paid Hosting subscription.' }, 409);
     }
-    if (!c.env.STRIPE_SECRET_KEY || !c.env.STRIPE_PRICE_ID_PAID_10) {
+    const stripeSecretKey = c.env.STRIPE_SECRET_KEY?.trim();
+    const stripePriceId = c.env.STRIPE_PRICE_ID_PAID_10?.trim();
+    if (!stripeSecretKey || !stripePriceId) {
       return c.json({ error: 'Stripe billing is not configured on this server' }, 503);
     }
 
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://yarn-web-eu6.pages.dev').replace(/\/$/, '');
+    const rawWebBase = c.env.PUBLIC_WEB_BASE_URL?.trim().replace(/\/+$/, '');
+    const webBase = rawWebBase || 'https://yarn-web-eu6.pages.dev';
     try {
       const session = await createStripeCheckoutSession({
-        stripeSecretKey: c.env.STRIPE_SECRET_KEY,
-        priceId: c.env.STRIPE_PRICE_ID_PAID_10,
+        stripeSecretKey,
+        priceId: stripePriceId,
         userId: user.id,
         email: user.email,
         customerId: user.stripe_customer_id,
@@ -468,19 +471,22 @@ export function createApp() {
     if (!limiter.check(`portal:${user.id}`, 20, 15 * 60 * 1000)) {
       return c.json({ error: 'Too many billing portal requests. Try again shortly.' }, 429);
     }
-    if (!user.stripe_customer_id) {
+    if (!user.stripe_customer_id?.trim()) {
       return c.json({ error: 'No active Stripe billing profile found for this account' }, 400);
     }
-    if (!c.env.STRIPE_SECRET_KEY) {
+    const stripeSecretKey = c.env.STRIPE_SECRET_KEY?.trim();
+    if (!stripeSecretKey) {
       return c.json({ error: 'Stripe billing is not configured on this server' }, 503);
     }
 
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://yarn-web-eu6.pages.dev').replace(/\/$/, '');
+    const rawWebBase = c.env.PUBLIC_WEB_BASE_URL?.trim().replace(/\/+$/, '');
+    const webBase = rawWebBase || 'https://yarn-web-eu6.pages.dev';
     try {
       const portal = await createStripePortalSession({
-        stripeSecretKey: c.env.STRIPE_SECRET_KEY,
+        stripeSecretKey,
         customerId: user.stripe_customer_id,
         returnUrl: webBase,
+        configurationId: c.env.STRIPE_PORTAL_CONFIGURATION_ID,
       });
       return c.json(portal);
     } catch (err) {
@@ -489,130 +495,327 @@ export function createApp() {
     }
   });
 
+  const HANDLED_STRIPE_EVENTS = new Set([
+    'checkout.session.completed',
+    'customer.subscription.deleted',
+    'customer.subscription.updated',
+  ]);
+
   app.post('/api/v1/webhooks/stripe', async (c) => {
-    if (!c.env.STRIPE_WEBHOOK_SECRET) {
+    const webhookSecret = c.env.STRIPE_WEBHOOK_SECRET?.trim();
+    if (!webhookSecret) {
       return c.json({ error: 'Stripe webhook secret not configured' }, 503);
     }
 
-    const contentLength = Number(c.req.header('content-length') ?? '0');
-    if (Number.isFinite(contentLength) && contentLength > MAX_STRIPE_WEBHOOK_BYTES) {
-      return c.json({ error: 'Webhook payload too large' }, 413);
+    const bodyResult = await readBoundedUploadBody(c.req.raw, MAX_STRIPE_WEBHOOK_BYTES);
+    if (!bodyResult.ok) {
+      if (bodyResult.error === 'Uploaded object cannot be empty') {
+        return c.json({ error: 'Empty webhook payload' }, 400);
+      }
+      return c.json(
+        { error: bodyResult.status === 413 ? 'Webhook payload too large' : bodyResult.error },
+        bodyResult.status
+      );
     }
 
-    const rawBody = await c.req.text();
-    if (rawBody.length > MAX_STRIPE_WEBHOOK_BYTES) {
-      return c.json({ error: 'Webhook payload too large' }, 413);
+    let rawBody: string;
+    try {
+      rawBody = new TextDecoder('utf-8', { fatal: true }).decode(bodyResult.bytes);
+    } catch {
+      return c.json({ error: 'Invalid UTF-8 webhook payload' }, 400);
     }
 
     const sigOk = await verifyStripeWebhookSignature(
       rawBody,
       c.req.header('stripe-signature'),
-      c.env.STRIPE_WEBHOOK_SECRET
+      webhookSecret
     );
     if (!sigOk) {
       return c.json({ error: 'Invalid Stripe signature' }, 400);
     }
 
-    let event: {
-      type?: string;
-      data?: {
-        object?: {
-          mode?: string;
-          payment_status?: string;
-          client_reference_id?: string;
-          customer?: string;
-          subscription?: string;
-          id?: string;
-          status?: string;
-          metadata?: { user_id?: string };
-        };
-      };
-    };
+    let parsed: unknown;
     try {
-      event = JSON.parse(rawBody);
+      parsed = JSON.parse(rawBody);
     } catch {
       return c.json({ error: 'Malformed JSON payload' }, 400);
     }
 
-    const obj = event.data?.object;
-    if (!obj) return c.json({ received: true });
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return c.json({ error: 'Invalid Stripe event payload' }, 400);
+    }
 
-    if (event.type === 'checkout.session.completed') {
-      // Only activate paid tier when checkout mode is subscription (or omitted in minimal mocks)
-      // and payment is not explicitly unpaid
-      const validMode = !obj.mode || obj.mode === 'subscription';
-      const validPayment =
-        !obj.payment_status ||
-        obj.payment_status === 'paid' ||
-        obj.payment_status === 'no_payment_required';
-      const userId = obj.metadata?.user_id ?? obj.client_reference_id;
-      if (userId && validMode && validPayment) {
-        await c.env.DB.prepare(
-          `UPDATE users
-           SET plan = 'paid', stripe_customer_id = ?, stripe_subscription_id = ?, plan_expires_at = NULL
-           WHERE id = ?`
+    const event = parsed as {
+      id?: unknown;
+      type?: unknown;
+      data?: {
+        object?: {
+          mode?: unknown;
+          payment_status?: unknown;
+          client_reference_id?: unknown;
+          customer?: unknown;
+          subscription?: unknown;
+          id?: unknown;
+          status?: unknown;
+          items?: {
+            data?: Array<{ price?: { id?: unknown } | null } | null>;
+          } | null;
+          metadata?: { user_id?: unknown; app?: unknown } | null;
+        };
+      };
+    };
+
+    if (typeof event.type !== 'string' || !event.type) {
+      return c.json({ error: 'Invalid Stripe event payload' }, 400);
+    }
+    const eventType = event.type;
+
+    if (!HANDLED_STRIPE_EVENTS.has(eventType)) {
+      return c.json({ received: true, ignored: true });
+    }
+
+    const obj = event.data?.object;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      return c.json({ received: true, ignored: true });
+    }
+
+    const objMeta =
+      obj.metadata && typeof obj.metadata === 'object' && !Array.isArray(obj.metadata)
+        ? obj.metadata
+        : null;
+    // Ignore cross-product events on the shared Stripe account (e.g. metadata.app = 'ducipont')
+    if (
+      typeof objMeta?.app === 'string' &&
+      objMeta.app.trim() &&
+      objMeta.app.trim() !== 'yarn'
+    ) {
+      return c.json({ received: true, ignored: true });
+    }
+
+    const status = typeof obj.status === 'string' ? obj.status : '';
+    const configuredPriceId = c.env.STRIPE_PRICE_ID_PAID_10?.trim();
+    if (
+      eventType === 'customer.subscription.updated' &&
+      (status === 'active' || status === 'trialing') &&
+      configuredPriceId &&
+      obj.items &&
+      typeof obj.items === 'object' &&
+      Array.isArray(obj.items.data)
+    ) {
+      const itemPriceIds = obj.items.data
+        .map((item) =>
+          item &&
+          typeof item === 'object' &&
+          'price' in item &&
+          item.price &&
+          typeof item.price === 'object' &&
+          typeof item.price.id === 'string'
+            ? item.price.id
+            : null
         )
-          .bind(obj.customer ?? null, obj.subscription ?? null, userId)
-          .run();
+        .filter((id): id is string => id !== null);
+      if (itemPriceIds.length > 0 && !itemPriceIds.includes(configuredPriceId)) {
+        return c.json({ received: true, ignored: true });
       }
-    } else if (event.type === 'customer.subscription.deleted') {
-      // Generous 30-day grace period so users can resubscribe or migrate links to BYO.
-      // Scope by subscription ID when present so an older canceled sub cannot downgrade a newer active one.
-      const graceEndsAt = Date.now() + PAID_CANCELLATION_GRACE_DAYS * MS_PER_DAY;
-      const customerId = obj.customer ?? null;
-      const subId = obj.id ?? null;
-      if (subId) {
-        await c.env.DB.prepare(
-          `UPDATE users
-           SET plan = 'grace', plan_expires_at = COALESCE(plan_expires_at, ?)
-           WHERE stripe_subscription_id = ? OR (stripe_subscription_id IS NULL AND stripe_customer_id = ?)`
-        )
-          .bind(graceEndsAt, subId, customerId)
-          .run();
-      } else if (customerId) {
-        await c.env.DB.prepare(
-          `UPDATE users
-           SET plan = 'grace', plan_expires_at = COALESCE(plan_expires_at, ?)
-           WHERE stripe_customer_id = ?`
-        )
-          .bind(graceEndsAt, customerId)
-          .run();
+    }
+
+    // Race-safe idempotency claim via PRIMARY KEY conflict. If the state update below throws
+    // a transient D1 error, delete the claim in catch before rethrowing so Stripe can retry.
+    const rawEventId = typeof event.id === 'string' ? event.id.trim() : '';
+    const eventId = rawEventId.length > 0 ? rawEventId : null;
+    if (eventId) {
+      const claim = await c.env.DB.prepare(
+        'INSERT OR IGNORE INTO stripe_events (id, type, processed_at) VALUES (?, ?, ?)'
+      )
+        .bind(eventId, eventType, Date.now())
+        .run();
+      const claimChanges = (claim as { meta?: { changes?: unknown } } | null)?.meta?.changes;
+      if (typeof claimChanges !== 'number') {
+        console.warn(
+          JSON.stringify({ event: 'stripe_event_claim_changes_missing', eventId, eventType })
+        );
+      } else if (claimChanges === 0) {
+        return c.json({ received: true, duplicate: true });
       }
-    } else if (event.type === 'customer.subscription.updated') {
-      const customerId = obj.customer ?? null;
-      const subId = obj.id ?? null;
-      const status = obj.status ?? '';
-      if (customerId && (status === 'active' || status === 'trialing')) {
-        await c.env.DB.prepare(
-          `UPDATE users
-           SET plan = 'paid', stripe_subscription_id = COALESCE(?, stripe_subscription_id), plan_expires_at = NULL
-           WHERE stripe_customer_id = ?`
-        )
-          .bind(subId, customerId)
-          .run();
-      } else if (
-        customerId &&
-        (status === 'canceled' || status === 'unpaid' || status === 'incomplete_expired')
-      ) {
+    }
+
+    try {
+      if (eventType === 'checkout.session.completed') {
+        // Only activate paid tier when checkout mode is subscription (or omitted in minimal mocks)
+        // and payment is not explicitly unpaid
+        const validMode = obj.mode === undefined || obj.mode === 'subscription';
+        const validPayment =
+          obj.payment_status === undefined ||
+          obj.payment_status === 'paid' ||
+          obj.payment_status === 'no_payment_required';
+        const metaUserId =
+          typeof objMeta?.user_id === 'string' && objMeta.user_id ? objMeta.user_id : null;
+        const refUserId =
+          typeof obj.client_reference_id === 'string' && obj.client_reference_id
+            ? obj.client_reference_id
+            : null;
+        const userId = metaUserId ?? refUserId;
+        const customerId = typeof obj.customer === 'string' && obj.customer ? obj.customer : null;
+        const subId =
+          typeof obj.subscription === 'string' && obj.subscription ? obj.subscription : null;
+        if (userId && validMode && validPayment) {
+          if (subId) {
+            // Prevent delayed checkout.session.completed (with a distinct event.id) from
+            // resurrecting grace+sub_1 or overwriting active paid+sub_2, while allowing
+            // grace+sub_1 re-subscriptions with sub_2 (and grace+NULL upgrades via IS).
+            await c.env.DB.prepare(
+              `UPDATE users
+               SET plan = 'paid',
+                   stripe_customer_id = COALESCE(?, stripe_customer_id),
+                   stripe_subscription_id = COALESCE(?, stripe_subscription_id),
+                   plan_expires_at = NULL
+               WHERE id = ?
+                 AND (plan != 'paid' OR stripe_subscription_id IS NULL OR stripe_subscription_id = ?)
+                 AND NOT (plan = 'grace' AND stripe_subscription_id IS ?)`
+            )
+              .bind(customerId, subId, userId, subId, subId)
+              .run();
+          } else {
+            await c.env.DB.prepare(
+              `UPDATE users
+               SET plan = 'paid',
+                   stripe_customer_id = COALESCE(?, stripe_customer_id),
+                   plan_expires_at = NULL
+               WHERE id = ? AND plan != 'grace'`
+            )
+              .bind(customerId, userId)
+              .run();
+          }
+        }
+      } else if (eventType === 'customer.subscription.deleted') {
+        // Generous 30-day grace period so users can resubscribe or migrate links to BYO.
+        // Scope by subscription ID when present and restrict to paid/grace so free users
+        // never bounce back into grace on delayed delete events.
         const graceEndsAt = Date.now() + PAID_CANCELLATION_GRACE_DAYS * MS_PER_DAY;
-        if (subId) {
+        const customerId = typeof obj.customer === 'string' && obj.customer ? obj.customer : null;
+        const subId = typeof obj.id === 'string' && obj.id ? obj.id : null;
+        if (subId && customerId) {
           await c.env.DB.prepare(
             `UPDATE users
              SET plan = 'grace', plan_expires_at = COALESCE(plan_expires_at, ?)
-             WHERE stripe_customer_id = ? AND (stripe_subscription_id = ? OR stripe_subscription_id IS NULL)`
+             WHERE (stripe_subscription_id = ? OR (stripe_subscription_id IS NULL AND stripe_customer_id = ?))
+               AND plan IN ('paid', 'grace')`
           )
-            .bind(graceEndsAt, customerId, subId)
+            .bind(graceEndsAt, subId, customerId)
             .run();
-        } else {
+        } else if (subId) {
           await c.env.DB.prepare(
             `UPDATE users
              SET plan = 'grace', plan_expires_at = COALESCE(plan_expires_at, ?)
-             WHERE stripe_customer_id = ?`
+             WHERE stripe_subscription_id = ? AND plan IN ('paid', 'grace')`
+          )
+            .bind(graceEndsAt, subId)
+            .run();
+        } else if (customerId) {
+          await c.env.DB.prepare(
+            `UPDATE users
+             SET plan = 'grace', plan_expires_at = COALESCE(plan_expires_at, ?)
+             WHERE stripe_customer_id = ? AND plan IN ('paid', 'grace')`
           )
             .bind(graceEndsAt, customerId)
             .run();
         }
+      } else if (eventType === 'customer.subscription.updated') {
+        const customerId = typeof obj.customer === 'string' && obj.customer ? obj.customer : null;
+        const subId = typeof obj.id === 'string' && obj.id ? obj.id : null;
+        const metaUserId =
+          typeof objMeta?.user_id === 'string' && objMeta.user_id ? objMeta.user_id : null;
+        if (status === 'active' || status === 'trialing') {
+          // Scope active/trialing updates to matching subscription ID (or NULL) so a stale
+          // update from an older subscription cannot overwrite a newer active subscription.
+          let affected = 0;
+          if (customerId && subId) {
+            const res = await c.env.DB.prepare(
+              `UPDATE users
+               SET plan = 'paid',
+                   stripe_subscription_id = COALESCE(?, stripe_subscription_id),
+                   plan_expires_at = NULL
+               WHERE stripe_customer_id = ? AND (stripe_subscription_id = ? OR stripe_subscription_id IS NULL)`
+            )
+              .bind(subId, customerId, subId)
+              .run();
+            affected = getAffectedRowCount(res);
+          } else if (customerId && !subId) {
+            const res = await c.env.DB.prepare(
+              `UPDATE users
+               SET plan = 'paid', plan_expires_at = NULL
+               WHERE stripe_customer_id = ? AND stripe_subscription_id IS NULL`
+            )
+              .bind(customerId)
+              .run();
+            affected = getAffectedRowCount(res);
+          }
+          // Out-of-order fallback when subscription.updated arrives before checkout.session.completed.
+          // Still scoped to (NULL OR matching subId) so stale subscriptions never clobber a newer one;
+          // re-subscriptions are linked authoritatively by checkout.session.completed.
+          if (affected === 0 && metaUserId) {
+            await c.env.DB.prepare(
+              `UPDATE users
+               SET plan = 'paid',
+                   stripe_customer_id = COALESCE(?, stripe_customer_id),
+                   stripe_subscription_id = COALESCE(?, stripe_subscription_id),
+                   plan_expires_at = NULL
+               WHERE id = ? AND (stripe_subscription_id IS NULL OR stripe_subscription_id = ?)`
+            )
+              .bind(customerId, subId, metaUserId, subId)
+              .run();
+          }
+        } else if (
+          status === 'canceled' ||
+          status === 'unpaid' ||
+          status === 'incomplete_expired'
+        ) {
+          const graceEndsAt = Date.now() + PAID_CANCELLATION_GRACE_DAYS * MS_PER_DAY;
+          if (subId && customerId) {
+            await c.env.DB.prepare(
+              `UPDATE users
+               SET plan = 'grace', plan_expires_at = COALESCE(plan_expires_at, ?)
+               WHERE (stripe_subscription_id = ? OR (stripe_subscription_id IS NULL AND stripe_customer_id = ?))
+                 AND plan IN ('paid', 'grace')`
+            )
+              .bind(graceEndsAt, subId, customerId)
+              .run();
+          } else if (subId) {
+            await c.env.DB.prepare(
+              `UPDATE users
+               SET plan = 'grace', plan_expires_at = COALESCE(plan_expires_at, ?)
+               WHERE stripe_subscription_id = ? AND plan IN ('paid', 'grace')`
+            )
+              .bind(graceEndsAt, subId)
+              .run();
+          } else if (customerId) {
+            await c.env.DB.prepare(
+              `UPDATE users
+               SET plan = 'grace', plan_expires_at = COALESCE(plan_expires_at, ?)
+               WHERE stripe_customer_id = ? AND plan IN ('paid', 'grace')`
+            )
+              .bind(graceEndsAt, customerId)
+              .run();
+          }
+        }
       }
+    } catch (err) {
+      if (eventId) {
+        await c.env.DB.prepare('DELETE FROM stripe_events WHERE id = ?')
+          .bind(eventId)
+          .run()
+          .catch((rollbackErr) => {
+            console.error(
+              JSON.stringify({
+                event: 'stripe_event_rollback_failed',
+                eventId,
+                eventType,
+                err: String(rollbackErr),
+              })
+            );
+          });
+      }
+      throw err;
     }
 
     return c.json({ received: true });

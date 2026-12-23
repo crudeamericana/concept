@@ -21,6 +21,7 @@ export interface WorkerEnv {
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_PRICE_ID_PAID_10?: string;
+  STRIPE_PORTAL_CONFIGURATION_ID?: string;
 }
 
 export interface UserRow {

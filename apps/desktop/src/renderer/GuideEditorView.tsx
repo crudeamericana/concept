@@ -280,15 +280,43 @@ export function GuideEditorView({
   const [sharing, setSharing] = useState(false);
   const [polishing, setPolishing] = useState(false);
   const [shareUrl, setShareUrl] = useState<string | null>(null);
+  const [storageTier, setStorageTier] = useState<'free' | 'paid'>('free');
+  const [canUsePaid, setCanUsePaid] = useState(false);
 
   useEffect(() => {
+    let canceled = false;
     void api
       .list()
       .then((list) => {
+        if (canceled) return;
         const meta = list.find((g) => g.id === doc.id);
         setShareUrl(meta?.share?.shareUrl ?? null);
+        if (meta?.share?.storageTier === 'paid') {
+          setStorageTier('paid');
+        } else {
+          setStorageTier('free');
+        }
       })
       .catch(() => null);
+
+    const getAccountInfo = window.yarn?.getAccountInfo;
+    if (getAccountInfo) {
+      void getAccountInfo()
+        .then((acc) => {
+          if (!canceled) {
+            setCanUsePaid(acc?.plan === 'paid');
+          }
+        })
+        .catch(() => {
+          if (!canceled) setCanUsePaid(false);
+        });
+    } else {
+      setCanUsePaid(false);
+    }
+
+    return () => {
+      canceled = true;
+    };
   }, [api, doc.id]);
 
   async function handleExport(format: GuideExportFormat) {
@@ -314,7 +342,8 @@ export function GuideEditorView({
     setExportStatus('Redacting & uploading guide…');
     try {
       await persistNow(doc);
-      const res = await api.share(doc.id, 'free');
+      const selectedTier: 'free' | 'paid' = canUsePaid ? storageTier : 'free';
+      const res = await api.share(doc.id, selectedTier);
       setShareUrl(res.shareUrl);
       await window.yarn?.copyToClipboard(res.shareUrl);
       setExportStatus(
@@ -452,6 +481,27 @@ export function GuideEditorView({
             >
               Export PDF
             </button>
+            <select
+              aria-label="Guide hosting tier"
+              value={canUsePaid ? storageTier : 'free'}
+              disabled={sharing}
+              onChange={(e) =>
+                setStorageTier(e.target.value === 'paid' && canUsePaid ? 'paid' : 'free')
+              }
+              style={{
+                padding: '6px 8px',
+                borderRadius: 7,
+                border: '1px solid var(--border)',
+                background: 'var(--bg-surface)',
+                color: 'var(--ink)',
+                fontSize: 12,
+              }}
+            >
+              <option value="free">Free (45d)</option>
+              <option value="paid" disabled={!canUsePaid}>
+                {canUsePaid ? 'Paid (Permanent)' : 'Paid (Upgrade required)'}
+              </option>
+            </select>
             <button
               type="button"
               className="yarn-btn yarn-btn-primary"

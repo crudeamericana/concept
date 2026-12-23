@@ -162,4 +162,88 @@ describe('GuideShareManager fail-closed sharing', () => {
       db.close();
     }
   });
+
+  it('sends Authorization Bearer token on init and DELETE when signed in while preserving x-yarn-device-secret', async () => {
+    const dir = await makeTempDir();
+    const guidesRoot = path.join(dir, 'guides');
+    const db = new LibraryDatabase(path.join(dir, 'library.sqlite'));
+    const helper = new GuideHelperClient({ forceMock: true });
+    const manager = new GuideManager({ guidesRoot, libraryDb: db, helper });
+    const deviceAuth = new DeviceAuthStore(dir, {
+      isEncryptionAvailable: () => false,
+      encryptString: (v: string) => Buffer.from(v, 'utf8'),
+      decryptString: (b: Buffer) => b.toString('utf8'),
+    });
+    await deviceAuth.saveSessionToken('session-token-paid-guide');
+
+    const captured: Array<{ method: string; url: string; headers: Headers }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      captured.push({ method, url, headers: new Headers(init?.headers) });
+
+      if (method === 'POST' && url.endsWith('/api/v1/guides/init')) {
+        return new Response(
+          JSON.stringify({
+            id: 'sh_paid01',
+            shareUrl: 'https://yarn.test/g/sh_paid01',
+            manifestUrl: 'https://api.yarn.test/api/v1/guides/sh_paid01/assets/manifest.json',
+            uploadBaseUrl: 'https://api.yarn.test/api/v1/guides/sh_paid01/assets',
+            expiresAt: null,
+          }),
+          { status: 201 }
+        );
+      }
+      if (method === 'PUT') {
+        return new Response(JSON.stringify({ ok: true, url, sizeBytes: 50 }), { status: 200 });
+      }
+      if (method === 'POST' && url.endsWith('/complete')) {
+        return new Response(JSON.stringify({ ok: true, status: 'active' }), { status: 200 });
+      }
+      if (method === 'DELETE') {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response('unexpected', { status: 500 });
+    };
+
+    try {
+      const started = await manager.startCapture({
+        mode: 'window',
+        autoRedact: true,
+        title: 'Paid Guide',
+      });
+      helper.emitSyntheticEvent({
+        type: 'step.captured',
+        sessionId: started.sessionId!,
+        seq: 1,
+        timestampMs: 250,
+        kind: 'manual',
+        appName: 'Browser',
+        elementRole: 'button',
+        elementLabel: 'Continue',
+        confidence: 1,
+      });
+      const doc = await manager.stopCapture();
+      expect(doc).not.toBeNull();
+
+      const shareManager = new GuideShareManager(db, manager, deviceAuth, undefined, mockFetch);
+      await shareManager.shareGuide(doc!.id, 'paid');
+      await shareManager.unpublishGuide(doc!.id);
+
+      const initCall = captured.find(
+        (c) => c.method === 'POST' && c.url.endsWith('/api/v1/guides/init')
+      );
+      expect(initCall).toBeDefined();
+      expect(initCall!.headers.get('authorization')).toBe('Bearer session-token-paid-guide');
+      expect(initCall!.headers.get('x-yarn-device-secret')).toBeTruthy();
+
+      const delCall = captured.find((c) => c.method === 'DELETE');
+      expect(delCall).toBeDefined();
+      expect(delCall!.headers.get('authorization')).toBe('Bearer session-token-paid-guide');
+      expect(delCall!.headers.get('x-yarn-device-secret')).toBeTruthy();
+    } finally {
+      helper.dispose();
+      db.close();
+    }
+  });
 });

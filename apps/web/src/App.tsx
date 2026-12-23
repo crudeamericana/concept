@@ -46,6 +46,11 @@ function clampMarkerPercent(pct: number): number {
   return Math.min(98, Math.max(2, pct));
 }
 
+export function getBillingReturnStatus(search: string): 'success' | 'canceled' | null {
+  const value = new URLSearchParams(search).get('billing');
+  return value === 'success' || value === 'canceled' ? value : null;
+}
+
 export function App() {
   const guideId = getGuideIdFromPath();
   const apiBase =
@@ -406,12 +411,55 @@ function VideoViewer({ apiBase }: { apiBase: string }) {
   }
 
   if (!videoId) {
+    const billingStatus = getBillingReturnStatus(window.location.search);
     return (
       <main className="viewer-card">
         <div className="viewer-brand">
           <YarnIcon size={22} />
           <span>Yarn</span>
         </div>
+        {billingStatus === 'success' && (
+          <div
+            role="status"
+            style={{
+              margin: '0 0 18px',
+              padding: '14px 16px',
+              borderRadius: 'var(--radius-md)',
+              background: 'var(--success-soft)',
+              border: '1px solid var(--success-border)',
+              color: 'var(--ink)',
+            }}
+          >
+            <strong style={{ display: 'block', marginBottom: 4, color: 'var(--success)' }}>
+              Checkout complete
+            </strong>
+            <p style={{ margin: 0, fontSize: 14, color: 'var(--ink-secondary)' }}>
+              Your Paid Hosting checkout completed and your account is being updated. Return to the
+              Yarn desktop app and click <strong>Refresh</strong> under Storage &amp; Billing.
+            </p>
+          </div>
+        )}
+        {billingStatus === 'canceled' && (
+          <div
+            role="status"
+            style={{
+              margin: '0 0 18px',
+              padding: '14px 16px',
+              borderRadius: 'var(--radius-md)',
+              background: 'var(--accent-soft)',
+              border: '1px solid var(--accent-border)',
+              color: 'var(--ink)',
+            }}
+          >
+            <strong style={{ display: 'block', marginBottom: 4, color: 'var(--ink)' }}>
+              Checkout canceled
+            </strong>
+            <p style={{ margin: 0, fontSize: 14, color: 'var(--ink-secondary)' }}>
+              No charge was made and you remain on your current plan. You can return to the Yarn
+              desktop app and upgrade anytime.
+            </p>
+          </div>
+        )}
         <h1 style={{ margin: '0 0 8px', fontSize: 22 }}>Shared recordings, kept simple.</h1>
         <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>
           Open a shared link (e.g. <code>/&lt;video-id&gt;</code>) to watch, react, and leave

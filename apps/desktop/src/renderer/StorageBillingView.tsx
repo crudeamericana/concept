@@ -52,7 +52,7 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
   const [magicToken, setMagicToken] = useState('');
   const [magicSent, setMagicSent] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
-  const [billingBusy, setBillingBusy] = useState(false);
+  const [billingAction, setBillingAction] = useState<'checkout' | 'portal' | null>(null);
   const [authMessage, setAuthMessage] = useState<NoticeMessage | null>(null);
 
   const refresh = useCallback(async () => {
@@ -629,20 +629,20 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
               </div>
             </div>
 
-            <div style={{ display: 'flex', gap: 8 }}>
-              {account.plan !== 'paid' ? (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {account.plan !== 'paid' && (
                 <button
                   type="button"
-                  disabled={billingBusy}
+                  disabled={billingAction !== null}
                   onClick={async () => {
                     setAuthMessage(null);
-                    setBillingBusy(true);
+                    setBillingAction('checkout');
                     try {
                       await api?.startPaidCheckout();
                     } catch (err) {
                       setAuthMessage({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
                     } finally {
-                      setBillingBusy(false);
+                      setBillingAction(null);
                     }
                   }}
                   style={{
@@ -656,21 +656,25 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                     fontSize: 13,
                   }}
                 >
-                  {billingBusy ? 'Opening Checkout…' : 'Upgrade to Paid Hosting ($10/month · 2K Permanent)'}
+                  {billingAction === 'checkout'
+                    ? 'Opening Checkout…'
+                    : 'Upgrade to Paid Hosting ($10/month · 2K Permanent)'}
                 </button>
-              ) : (
+              )}
+              {(account.plan === 'paid' || account.plan === 'grace') &&
+                account.hasBillingProfile === true && (
                 <button
                   type="button"
-                  disabled={billingBusy}
+                  disabled={billingAction !== null}
                   onClick={async () => {
                     setAuthMessage(null);
-                    setBillingBusy(true);
+                    setBillingAction('portal');
                     try {
                       await api?.openBillingPortal();
                     } catch (err) {
                       setAuthMessage({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
                     } finally {
-                      setBillingBusy(false);
+                      setBillingAction(null);
                     }
                   }}
                   style={{
@@ -684,7 +688,11 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
                     fontSize: 13,
                   }}
                 >
-                  {billingBusy ? 'Opening Portal…' : 'Manage Subscription (Stripe Portal)'}
+                  {billingAction === 'portal'
+                    ? 'Opening Portal…'
+                    : account.plan === 'grace'
+                      ? 'Manage Billing / Invoices (Stripe Portal)'
+                      : 'Manage Subscription (Stripe Portal)'}
                 </button>
               )}
             </div>

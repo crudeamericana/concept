@@ -179,6 +179,7 @@ export interface UserAccountInfo {
   storageUsedBytes: number;
   storageSoftCapBytes: number;
   planExpiresAt: number | null;
+  hasBillingProfile?: boolean;
 }
 
 export interface UploadTarget {

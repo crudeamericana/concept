@@ -51,7 +51,7 @@ function createMockGuideEnv(opts?: { listPageSize?: number }) {
         const page = matched.slice(0, listPageSize);
         const truncated = matched.length > listPageSize;
         return {
-          objects: page.map((key) => ({ key })),
+          objects: page.map((key) => ({ key, size: store.get(key)?.bytes.byteLength ?? 0 })),
           truncated,
           cursor: truncated ? page[page.length - 1] : undefined,
         };
@@ -593,5 +593,487 @@ describe('Guide Mode sharing API', () => {
     const data = (await completeRes.json()) as { thumbnailUrl: string | null };
     expect(data.thumbnailUrl).toBeNull();
     expect(guides.get(id)?.thumbnail_url).toBeNull();
+  });
+
+  it('skips unuploaded thumbnailName on POST /complete via bucket.head()', async () => {
+    const app = createApp();
+    const { env, guides } = createMockGuideEnv();
+    const secret = 'device-secret-missing-thumb';
+
+    const initRes = await app.request(
+      'https://api.yarn.test/api/v1/guides/init',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ title: 'Missing Thumb', stepCount: 1 }),
+      },
+      env
+    );
+    const { id } = (await initRes.json()) as { id: string };
+    await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`,
+      {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ steps: [] }),
+      },
+      env
+    );
+
+    const completeRes = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/complete`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ thumbnailName: 'step-9999.png' }),
+      },
+      env
+    );
+    expect(completeRes.status).toBe(200);
+    const data = (await completeRes.json()) as { thumbnailUrl: string | null };
+    expect(data.thumbnailUrl).toBeNull();
+    expect(guides.get(id)?.thumbnail_url).toBeNull();
+  });
+
+  it('authorizes DELETE on account-owned guides by Bearer owner_user_id (mirroring isVideoOwner)', async () => {
+    const app = createApp();
+    const { env, paidObjects, users, sessions } = createMockGuideEnv();
+    const secret = 'device-secret-paid-delete';
+    const ownerToken = 'owner-paid-token';
+    const otherToken = 'other-user-token';
+
+    sessions.set(await sha256Hex(ownerToken), { user_id: 'u-owner', expires_at: Date.now() + 60_000 });
+    users.set('u-owner', {
+      id: 'u-owner',
+      email: 'owner@example.com',
+      plan: 'paid',
+      stripe_customer_id: null,
+      stripe_subscription_id: null,
+      storage_used_bytes: 0,
+      plan_expires_at: null,
+      created_at: Date.now(),
+    });
+    sessions.set(await sha256Hex(otherToken), { user_id: 'u-other', expires_at: Date.now() + 60_000 });
+    users.set('u-other', {
+      id: 'u-other',
+      email: 'other@example.com',
+      plan: 'free',
+      stripe_customer_id: null,
+      stripe_subscription_id: null,
+      storage_used_bytes: 0,
+      plan_expires_at: null,
+      created_at: Date.now(),
+    });
+
+    const initRes = await app.request(
+      'https://api.yarn.test/api/v1/guides/init',
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-yarn-device-secret': secret,
+          authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({ title: 'Paid Delete Check', stepCount: 1, storageTier: 'paid' }),
+      },
+      env
+    );
+    expect(initRes.status).toBe(201);
+    const { id } = (await initRes.json()) as { id: string };
+
+    await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`,
+      {
+        method: 'PUT',
+        headers: { 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ steps: [] }),
+      },
+      env
+    );
+
+    // No auth headers -> 401
+    expect(
+      (await app.request(`https://api.yarn.test/api/v1/guides/${id}`, { method: 'DELETE' }, env)).status
+    ).toBe(401);
+
+    // Wrong Bearer user even with matching device secret -> 403
+    expect(
+      (
+        await app.request(
+          `https://api.yarn.test/api/v1/guides/${id}`,
+          {
+            method: 'DELETE',
+            headers: {
+              'x-yarn-device-secret': secret,
+              authorization: `Bearer ${otherToken}`,
+            },
+          },
+          env
+        )
+      ).status
+    ).toBe(403);
+
+    // Owner Bearer token WITHOUT device header -> 200 and purges PAID_BUCKET objects
+    const delRes = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}`,
+      {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${ownerToken}` },
+      },
+      env
+    );
+    expect(delRes.status).toBe(200);
+    expect(paidObjects.size).toBe(0);
+  });
+
+  it('enforces per-guide asset count cap on PUT while allowing overwrites of existing keys', async () => {
+    const app = createApp();
+    const { env } = createMockGuideEnv();
+    const secret = 'device-secret-cap-check';
+
+    const initRes = await app.request(
+      'https://api.yarn.test/api/v1/guides/init',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ title: 'Cap Check', stepCount: 1 }),
+      },
+      env
+    );
+    expect(initRes.status).toBe(201);
+    const { id } = (await initRes.json()) as { id: string };
+
+    // For stepCount=1: maxAssets = Math.min(510, Math.max(1, 25) * 2 + 10) = 60
+    for (let i = 1; i <= 60; i += 1) {
+      const res = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}/assets/step-${i}.png`,
+        {
+          method: 'PUT',
+          headers: { 'x-yarn-device-secret': secret },
+          body: new Uint8Array([i & 0xff]),
+        },
+        env
+      );
+      expect(res.status).toBe(200);
+    }
+
+    // Overwriting an existing key still succeeds at the cap
+    const overwriteRes = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/step-1.png`,
+      {
+        method: 'PUT',
+        headers: { 'x-yarn-device-secret': secret },
+        body: new Uint8Array([42]),
+      },
+      env
+    );
+    expect(overwriteRes.status).toBe(200);
+
+    // 61st distinct key is rejected with 413
+    const excessRes = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/step-61.png`,
+      {
+        method: 'PUT',
+        headers: { 'x-yarn-device-secret': secret },
+        body: new Uint8Array([99]),
+      },
+      env
+    );
+    expect(excessRes.status).toBe(413);
+  });
+
+  it('enforces ownership parity across PUT, /complete, and DELETE on account-owned paid and signed-in free guides', async () => {
+    const app = createApp();
+    const { env, users, sessions } = createMockGuideEnv();
+    const ownerSecret = 'device-secret-owner-parity';
+    const unrelatedSecret = 'device-secret-unrelated-99';
+    const ownerToken = 'owner-parity-token';
+    const expiredToken = 'expired-parity-token';
+    const otherToken = 'other-parity-token';
+
+    sessions.set(await sha256Hex(ownerToken), { user_id: 'u-owner', expires_at: Date.now() + 60_000 });
+    sessions.set(await sha256Hex(expiredToken), { user_id: 'u-owner', expires_at: Date.now() - 1_000 });
+    users.set('u-owner', {
+      id: 'u-owner',
+      email: 'owner@example.com',
+      plan: 'paid',
+      stripe_customer_id: null,
+      stripe_subscription_id: null,
+      storage_used_bytes: 0,
+      plan_expires_at: null,
+      created_at: Date.now(),
+    });
+    sessions.set(await sha256Hex(otherToken), { user_id: 'u-other', expires_at: Date.now() + 60_000 });
+    users.set('u-other', {
+      id: 'u-other',
+      email: 'other@example.com',
+      plan: 'free',
+      stripe_customer_id: null,
+      stripe_subscription_id: null,
+      storage_used_bytes: 0,
+      plan_expires_at: null,
+      created_at: Date.now(),
+    });
+
+    // Test both 'paid' and signed-in 'free' account-owned guides
+    for (const tier of ['paid', 'free'] as const) {
+      const initRes = await app.request(
+        'https://api.yarn.test/api/v1/guides/init',
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-yarn-device-secret': ownerSecret,
+            authorization: `Bearer ${ownerToken}`,
+          },
+          body: JSON.stringify({ title: `Parity ${tier}`, stepCount: 1, storageTier: tier }),
+        },
+        env
+      );
+      expect(initRes.status).toBe(201);
+      const { id } = (await initRes.json()) as { id: string };
+
+      // PUT: missing Bearer + matching device secret -> 401 sign-in prompt
+      const putNoBearer = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`,
+        {
+          method: 'PUT',
+          headers: { 'x-yarn-device-secret': ownerSecret },
+          body: JSON.stringify({ steps: [] }),
+        },
+        env
+      );
+      expect(putNoBearer.status).toBe(401);
+      expect(((await putNoBearer.json()) as { error: string }).error).toMatch(/sign in/i);
+
+      // PUT: expired Bearer + matching device secret -> 401 sign-in prompt
+      const putExpired = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`,
+        {
+          method: 'PUT',
+          headers: {
+            'x-yarn-device-secret': ownerSecret,
+            authorization: `Bearer ${expiredToken}`,
+          },
+          body: JSON.stringify({ steps: [] }),
+        },
+        env
+      );
+      expect(putExpired.status).toBe(401);
+      expect(((await putExpired.json()) as { error: string }).error).toMatch(/sign in/i);
+
+      // PUT: wrong Bearer + matching device secret -> 403
+      const putWrongUser = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`,
+        {
+          method: 'PUT',
+          headers: {
+            'x-yarn-device-secret': ownerSecret,
+            authorization: `Bearer ${otherToken}`,
+          },
+          body: JSON.stringify({ steps: [] }),
+        },
+        env
+      );
+      expect(putWrongUser.status).toBe(403);
+
+      // PUT: unrelated device secret (no Bearer) -> 403
+      const putUnrelated = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`,
+        {
+          method: 'PUT',
+          headers: { 'x-yarn-device-secret': unrelatedSecret },
+          body: JSON.stringify({ steps: [] }),
+        },
+        env
+      );
+      expect(putUnrelated.status).toBe(403);
+
+      // PUT: owner Bearer (without device secret) -> 200
+      const putOwner = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`,
+        {
+          method: 'PUT',
+          headers: { authorization: `Bearer ${ownerToken}` },
+          body: JSON.stringify({ steps: [] }),
+        },
+        env
+      );
+      expect(putOwner.status).toBe(200);
+
+      // POST /complete: missing/expired Bearer + matching device secret -> 401
+      const completeNoBearer = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}/complete`,
+        {
+          method: 'POST',
+          headers: { 'x-yarn-device-secret': ownerSecret },
+        },
+        env
+      );
+      expect(completeNoBearer.status).toBe(401);
+      expect(((await completeNoBearer.json()) as { error: string }).error).toMatch(/sign in/i);
+
+      const completeExpired = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}/complete`,
+        {
+          method: 'POST',
+          headers: {
+            'x-yarn-device-secret': ownerSecret,
+            authorization: `Bearer ${expiredToken}`,
+          },
+        },
+        env
+      );
+      expect(completeExpired.status).toBe(401);
+      expect(((await completeExpired.json()) as { error: string }).error).toMatch(/sign in/i);
+
+      // POST /complete: wrong Bearer + matching device secret -> 403
+      const completeWrongUser = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}/complete`,
+        {
+          method: 'POST',
+          headers: {
+            'x-yarn-device-secret': ownerSecret,
+            authorization: `Bearer ${otherToken}`,
+          },
+        },
+        env
+      );
+      expect(completeWrongUser.status).toBe(403);
+
+      // POST /complete: unrelated device secret (no Bearer) -> 403
+      const completeUnrelated = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}/complete`,
+        {
+          method: 'POST',
+          headers: { 'x-yarn-device-secret': unrelatedSecret },
+        },
+        env
+      );
+      expect(completeUnrelated.status).toBe(403);
+
+      // POST /complete: owner Bearer (without device secret) -> 200
+      const completeOwner = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}/complete`,
+        {
+          method: 'POST',
+          headers: { authorization: `Bearer ${ownerToken}` },
+        },
+        env
+      );
+      expect(completeOwner.status).toBe(200);
+
+      // DELETE: missing Bearer + matching device secret -> 401 sign-in prompt
+      const delNoBearer = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}`,
+        {
+          method: 'DELETE',
+          headers: { 'x-yarn-device-secret': ownerSecret },
+        },
+        env
+      );
+      expect(delNoBearer.status).toBe(401);
+      expect(((await delNoBearer.json()) as { error: string }).error).toMatch(/sign in/i);
+
+      // DELETE: expired Bearer + matching device secret -> 401 sign-in prompt
+      const delExpired = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}`,
+        {
+          method: 'DELETE',
+          headers: {
+            'x-yarn-device-secret': ownerSecret,
+            authorization: `Bearer ${expiredToken}`,
+          },
+        },
+        env
+      );
+      expect(delExpired.status).toBe(401);
+      expect(((await delExpired.json()) as { error: string }).error).toMatch(/sign in/i);
+
+      // DELETE: unrelated device secret (no Bearer) -> 403
+      const delUnrelated = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}`,
+        {
+          method: 'DELETE',
+          headers: { 'x-yarn-device-secret': unrelatedSecret },
+        },
+        env
+      );
+      expect(delUnrelated.status).toBe(403);
+
+      // DELETE: wrong Bearer user + matching device secret -> 403
+      const delWrongUser = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}`,
+        {
+          method: 'DELETE',
+          headers: {
+            'x-yarn-device-secret': ownerSecret,
+            authorization: `Bearer ${otherToken}`,
+          },
+        },
+        env
+      );
+      expect(delWrongUser.status).toBe(403);
+
+      // DELETE: owner Bearer -> 200
+      const delOwner = await app.request(
+        `https://api.yarn.test/api/v1/guides/${id}`,
+        {
+          method: 'DELETE',
+          headers: { authorization: `Bearer ${ownerToken}` },
+        },
+        env
+      );
+      expect(delOwner.status).toBe(200);
+    }
+  });
+
+  it('rejects manifest.json as thumbnailName and falls back PUBLIC_WEB_BASE_URL="///" to apiOrigin', async () => {
+    const app = createApp();
+    const { env, guides } = createMockGuideEnv();
+    env.PUBLIC_WEB_BASE_URL = '///';
+    const secret = 'device-secret-thumb-json';
+
+    const initRes = await app.request(
+      'https://api.yarn.test/api/v1/guides/init',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ title: 'URL and Thumb Check', stepCount: 1 }),
+      },
+      env
+    );
+    expect(initRes.status).toBe(201);
+    const initData = (await initRes.json()) as { id: string; shareUrl: string };
+    expect(initData.shareUrl).toBe(`https://api.yarn.test/g/${initData.id}`);
+
+    const manifestUp = await app.request(
+      `https://api.yarn.test/api/v1/guides/${initData.id}/assets/manifest.json`,
+      {
+        method: 'PUT',
+        headers: { 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ steps: [] }),
+      },
+      env
+    );
+    expect(manifestUp.status).toBe(200);
+
+    const completeRes = await app.request(
+      `https://api.yarn.test/api/v1/guides/${initData.id}/complete`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ thumbnailName: 'manifest.json' }),
+      },
+      env
+    );
+    expect(completeRes.status).toBe(200);
+    const completeData = (await completeRes.json()) as {
+      shareUrl: string;
+      thumbnailUrl: string | null;
+    };
+    expect(completeData.shareUrl).toBe(`https://api.yarn.test/g/${initData.id}`);
+    expect(completeData.thumbnailUrl).toBeNull();
+    expect(guides.get(initData.id)?.thumbnail_url).toBeNull();
   });
 });

@@ -22,30 +22,26 @@ export function formatAccountInfo(user: UserRow): UserAccountInfo {
     storageUsedBytes: Math.max(0, user.storage_used_bytes),
     storageSoftCapBytes: TIER_LIMITS.paid.accountSoftCapBytes,
     planExpiresAt: user.plan_expires_at,
+    hasBillingProfile: Boolean(user.stripe_customer_id?.trim()),
   };
 }
 
 export async function resolveEffectiveUserPlan(
-  db: D1Database,
+  _db: D1Database,
   user: UserRow,
   nowMs: number = Date.now()
 ): Promise<UserRow> {
   if (user.plan === 'grace' && user.plan_expires_at !== null && user.plan_expires_at <= nowMs) {
-    // Guard against concurrently downgrading a user who just resubscribed via Stripe webhook
-    await db
-      .prepare(
-        "UPDATE users SET plan = 'free', plan_expires_at = NULL WHERE id = ? AND plan = 'grace' AND plan_expires_at IS NOT NULL AND plan_expires_at <= ?"
-      )
-      .bind(user.id, nowMs)
-      .run();
+    // Enforce 'free' in memory only; leave plan='grace' in D1 so the daily cron
+    // purges PAID_BUCKET videos/guides and resets storage_used_bytes = 0 before downgrading.
     return { ...user, plan: 'free', plan_expires_at: null };
   }
   return user;
 }
 
 /**
- * Resolves a `Bearer <token>` Authorization header to a UserRow, automatically
- * expiring elapsed 30-day grace periods back to 'free'.
+ * Resolves a `Bearer <token>` Authorization header to a UserRow, enforcing
+ * elapsed 30-day grace periods as effective 'free' in memory without mutating D1.
  */
 export async function authenticateBearerUser(
   db: D1Database,

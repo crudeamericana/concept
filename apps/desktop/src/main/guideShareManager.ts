@@ -74,16 +74,23 @@ export class GuideShareManager {
       this.resourcesRoot
     );
 
-    const settings = await this.deviceAuth.getSettings();
+    const [settings, deviceSecret, sessionToken] = await Promise.all([
+      this.deviceAuth.getSettings(),
+      this.deviceAuth.getDeviceHash(),
+      this.deviceAuth.getSessionToken(),
+    ]);
     const apiBase = settings.apiBaseUrl.replace(/\/+$/, '');
-    const deviceSecret = await this.deviceAuth.getDeviceHash();
+    const authHeaders: Record<string, string> = {
+      'x-yarn-device-secret': deviceSecret,
+      ...(sessionToken ? { authorization: `Bearer ${sessionToken}` } : {}),
+    };
 
     // 2. Initialize hosted guide share
     const initRes = await this.fetchFn(`${apiBase}/api/v1/guides/init`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'x-yarn-device-secret': deviceSecret,
+        ...authHeaders,
       },
       body: JSON.stringify({
         title: guide.title.trim() || 'Untitled Guide',
@@ -117,9 +124,7 @@ export class GuideShareManager {
 
       const putRes = await this.fetchFn(`${initData.uploadBaseUrl}/${assetName}`, {
         method: 'PUT',
-        headers: {
-          'x-yarn-device-secret': deviceSecret,
-        },
+        headers: authHeaders,
         body: bytes,
       });
 
@@ -173,7 +178,7 @@ export class GuideShareManager {
       method: 'PUT',
       headers: {
         'content-type': 'application/json',
-        'x-yarn-device-secret': deviceSecret,
+        ...authHeaders,
       },
       body: JSON.stringify(publicManifest),
     });
@@ -191,7 +196,7 @@ export class GuideShareManager {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          'x-yarn-device-secret': deviceSecret,
+          ...authHeaders,
         },
         body: JSON.stringify({ thumbnailName }),
       }
@@ -236,15 +241,22 @@ export class GuideShareManager {
     if (!existing) return null;
 
     if (existing.share?.shareId) {
-      const settings = await this.deviceAuth.getSettings();
+      const [settings, deviceSecret, sessionToken] = await Promise.all([
+        this.deviceAuth.getSettings(),
+        this.deviceAuth.getDeviceHash(),
+        this.deviceAuth.getSessionToken(),
+      ]);
       const apiBase = settings.apiBaseUrl.replace(/\/+$/, '');
-      const deviceSecret = await this.deviceAuth.getDeviceHash();
+      const delHeaders: Record<string, string> = {
+        'x-yarn-device-secret': deviceSecret,
+        ...(sessionToken ? { authorization: `Bearer ${sessionToken}` } : {}),
+      };
 
       const delRes = await this.fetchFn(
         `${apiBase}/api/v1/guides/${encodeURIComponent(existing.share.shareId)}`,
         {
           method: 'DELETE',
-          headers: { 'x-yarn-device-secret': deviceSecret },
+          headers: delHeaders,
         }
       );
 

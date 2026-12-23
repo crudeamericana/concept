@@ -73,10 +73,12 @@ jobs:
           STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
           STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
           STRIPE_PRICE_ID_PAID_10: ${{ secrets.STRIPE_PRICE_ID_PAID_10 }}
+          STRIPE_PORTAL_CONFIGURATION_ID: ${{ secrets.STRIPE_PORTAL_CONFIGURATION_ID }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           UPLOAD_SIGNING_SECRET: ${{ secrets.UPLOAD_SIGNING_SECRET }}
         run: |
-          for name in STRIPE_SECRET_KEY STRIPE_WEBHOOK_SECRET STRIPE_PRICE_ID_PAID_10 RESEND_API_KEY UPLOAD_SIGNING_SECRET; do
+          for name in STRIPE_SECRET_KEY STRIPE_WEBHOOK_SECRET STRIPE_PRICE_ID_PAID_10 STRIPE_PORTAL_CONFIGURATION_ID RESEND_API_KEY EMAIL_FROM UPLOAD_SIGNING_SECRET; do
             val="${!name}"
             if [[ -n "$val" ]]; then
               printf '%s' "$val" | pnpm exec wrangler secret put "$name"

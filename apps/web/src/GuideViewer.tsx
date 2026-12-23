@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { GuideDocumentSchema, sanitizeSafeUrl, type GuideDocument } from '@yarn/shared';
 import { YarnIcon } from './YarnIcon.js';
 
@@ -30,10 +30,63 @@ interface GuideViewerProps {
   apiBase: string;
 }
 
+export const MAX_UPLOAD_POLL_RETRIES = 6;
+const UPLOAD_POLL_BASE_MS = 3500;
+const UPLOAD_POLL_MAX_MS = 15000;
+
+export function formatGuideDocumentTitle(title: string): string {
+  const clean = title.trim();
+  return clean ? `${clean} — Yarn` : 'Yarn Guide';
+}
+
+export function getUploadPollDelayMs(failedAttempts: number): number {
+  const safeAttempts =
+    Number.isFinite(failedAttempts) && failedAttempts > 0 ? failedAttempts : 0;
+  return Math.min(Math.round(UPLOAD_POLL_BASE_MS * Math.pow(1.5, safeAttempts)), UPLOAD_POLL_MAX_MS);
+}
+
+export function shouldRetryUploadPoll(status: number | null, failedAttempts: number): boolean {
+  if (status !== null && status !== 429 && status < 500) {
+    return false;
+  }
+  return failedAttempts < MAX_UPLOAD_POLL_RETRIES;
+}
+
+export function parseCommentErrorMessage(payload: unknown): string {
+  if (payload && typeof payload === 'object' && 'error' in payload) {
+    const message = (payload as { error?: unknown }).error;
+    if (typeof message === 'string') {
+      const trimmed = message.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return 'Could not post comment.';
+}
+
+class GuideHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(message);
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
 export function GuideViewer({ guideId, apiBase }: GuideViewerProps) {
+  const guideKey = `${apiBase}::${guideId}`;
+  const activeGuideKeyRef = useRef<string | null>(guideKey);
+
   const [meta, setMeta] = useState<PublicGuideMeta | null>(null);
   const [manifest, setManifest] = useState<GuideDocument | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [commentError, setCommentError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
 
@@ -44,45 +97,133 @@ export function GuideViewer({ guideId, apiBase }: GuideViewerProps) {
 
   useEffect(() => {
     let canceled = false;
-    async function load() {
-      setLoading(true);
-      setError(null);
+    let pollTimer: number | undefined;
+    let activeController: AbortController | null = null;
+    let pollFailures = 0;
+
+    activeGuideKeyRef.current = guideKey;
+    setMeta(null);
+    setManifest(null);
+    setLightboxSrc(null);
+    setError(null);
+    setCommentError(null);
+    setPosting(false);
+    setLoading(true);
+
+    async function load(isPoll = false) {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+
+      if (!isPoll) {
+        setLoading(true);
+        setError(null);
+        setCommentError(null);
+      }
       try {
-        const res = await fetch(`${apiBase}/api/v1/guides/${encodeURIComponent(guideId)}`);
+        const res = await fetch(`${apiBase}/api/v1/guides/${encodeURIComponent(guideId)}`, {
+          signal: controller.signal,
+        });
+        if (canceled || controller.signal.aborted) return;
         if (!res.ok) {
-          throw new Error(res.status === 404 ? 'Guide not found.' : `Failed to load guide (${res.status}).`);
+          throw new GuideHttpError(
+            res.status === 404 ? 'Guide not found.' : `Failed to load guide (${res.status}).`,
+            res.status
+          );
         }
         const data = (await res.json()) as PublicGuideMeta;
-        if (canceled) return;
-        setMeta(data);
+        if (canceled || controller.signal.aborted) return;
+
+        if (data.status === 'uploading') {
+          pollFailures = 0;
+          setMeta(data);
+          setManifest(null);
+          setError(null);
+          pollTimer = window.setTimeout(() => {
+            void load(true);
+          }, getUploadPollDelayMs(0));
+          return;
+        }
 
         if (data.status === 'active' && data.manifestUrl) {
-          const mRes = await fetch(data.manifestUrl);
-          if (mRes.ok) {
-            const parsed = GuideDocumentSchema.safeParse(await mRes.json());
-            if (parsed.success && !canceled) {
-              setManifest(parsed.data);
-            }
+          const mRes = await fetch(data.manifestUrl, { signal: controller.signal });
+          if (canceled || controller.signal.aborted) return;
+          if (!mRes.ok) {
+            throw new GuideHttpError(`Failed to load guide content (${mRes.status}).`, mRes.status);
           }
+          const mJson: unknown = await mRes.json();
+          if (canceled || controller.signal.aborted) return;
+          const parsed = GuideDocumentSchema.safeParse(mJson);
+          if (!parsed.success) {
+            throw new GuideHttpError('Guide content could not be read.', 422);
+          }
+          setMeta(data);
+          setManifest(parsed.data);
+          setError(null);
+          return;
         }
+
+        setMeta(data);
+        setManifest(null);
+        setError(null);
       } catch (err) {
-        if (!canceled) {
+        if (canceled || controller.signal.aborted || isAbortError(err)) return;
+        const status = err instanceof GuideHttpError ? err.status : null;
+        if (isPoll && shouldRetryUploadPoll(status, pollFailures)) {
+          pollFailures += 1;
+          pollTimer = window.setTimeout(() => {
+            void load(true);
+          }, getUploadPollDelayMs(pollFailures));
+          return;
+        }
+        if (isPoll && pollFailures >= MAX_UPLOAD_POLL_RETRIES) {
+          setError('Unable to check guide status right now. Please refresh to try again.');
+        } else {
           setError(err instanceof Error ? err.message : 'Unable to load guide.');
         }
       } finally {
-        if (!canceled) setLoading(false);
+        if (!canceled && !controller.signal.aborted && !isPoll) setLoading(false);
       }
     }
-    void load();
+    void load(false);
     return () => {
       canceled = true;
+      activeGuideKeyRef.current = null;
+      activeController?.abort();
+      if (pollTimer !== undefined) {
+        window.clearTimeout(pollTimer);
+      }
     };
-  }, [apiBase, guideId]);
+  }, [apiBase, guideId, guideKey]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const title = manifest?.title ?? meta?.title;
+    if (!title) return;
+    const prevTitle = document.title;
+    document.title = formatGuideDocumentTitle(title);
+    return () => {
+      document.title = prevTitle;
+    };
+  }, [manifest?.title, meta?.title]);
+
+  useEffect(() => {
+    if (!lightboxSrc || typeof window === 'undefined') return;
+    const onKeyDown = (evt: KeyboardEvent) => {
+      if (evt.key === 'Escape') {
+        setLightboxSrc(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxSrc]);
 
   async function handlePostComment(evt: FormEvent) {
     evt.preventDefault();
     if (!authorName.trim() || !commentBody.trim() || !meta) return;
+    const requestGuideKey = guideKey;
     setPosting(true);
+    setCommentError(null);
     try {
       const res = await fetch(`${apiBase}/api/v1/guides/${encodeURIComponent(guideId)}/comments`, {
         method: 'POST',
@@ -94,15 +235,24 @@ export function GuideViewer({ guideId, apiBase }: GuideViewerProps) {
         }),
       });
       if (!res.ok) {
-        throw new Error('Could not post comment.');
+        const errPayload: unknown = await res.json().catch(() => null);
+        throw new Error(parseCommentErrorMessage(errPayload));
       }
       const created = (await res.json()) as PublicGuideComment;
-      setMeta((prev) => (prev ? { ...prev, comments: [...prev.comments, created] } : prev));
+      if (activeGuideKeyRef.current !== requestGuideKey) return;
+      setMeta((prev) =>
+        prev && prev.id === created.guideId
+          ? { ...prev, comments: [...prev.comments, created] }
+          : prev
+      );
       setCommentBody('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not post comment.');
+      if (activeGuideKeyRef.current !== requestGuideKey) return;
+      setCommentError(err instanceof Error ? err.message : 'Could not post comment.');
     } finally {
-      setPosting(false);
+      if (activeGuideKeyRef.current === requestGuideKey) {
+        setPosting(false);
+      }
     }
   }
 
@@ -152,7 +302,26 @@ export function GuideViewer({ guideId, apiBase }: GuideViewerProps) {
         </div>
       )}
 
-      {!loading && meta?.status === 'expired' && (
+      {!loading && !error && meta?.status === 'uploading' && (
+        <div
+          role="status"
+          style={{
+            padding: 20,
+            borderRadius: 10,
+            background: 'var(--bg-surface)',
+            border: '1px solid var(--border)',
+            color: 'var(--ink-secondary)',
+          }}
+        >
+          <h1 style={{ margin: '0 0 8px', fontSize: 20, color: 'var(--ink)' }}>{meta.title}</h1>
+          <p style={{ margin: 0 }}>
+            The creator is finishing uploading this guide. Steps will appear automatically as soon
+            as it is ready…
+          </p>
+        </div>
+      )}
+
+      {!loading && !error && meta?.status === 'expired' && (
         <div
           style={{
             padding: 20,
@@ -166,7 +335,7 @@ export function GuideViewer({ guideId, apiBase }: GuideViewerProps) {
         </div>
       )}
 
-      {!loading && meta && meta.status === 'active' && (
+      {!loading && !error && meta && meta.status === 'active' && (
         <>
           <section style={{ marginBottom: 24 }}>
             <h1 style={{ margin: '0 0 8px', fontSize: 28, letterSpacing: '-0.02em' }}>
@@ -410,6 +579,21 @@ export function GuideViewer({ guideId, apiBase }: GuideViewerProps) {
                   fontFamily: 'inherit',
                 }}
               />
+              {commentError && (
+                <div
+                  role="alert"
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 7,
+                    background: 'var(--danger-soft)',
+                    border: '1px solid var(--danger-border)',
+                    color: 'var(--danger)',
+                    fontSize: 13,
+                  }}
+                >
+                  {commentError}
+                </div>
+              )}
               <div>
                 <button
                   type="submit"
@@ -435,6 +619,7 @@ export function GuideViewer({ guideId, apiBase }: GuideViewerProps) {
       {lightboxSrc && (
         <div
           role="dialog"
+          aria-modal="true"
           aria-label="Screenshot preview"
           onClick={() => setLightboxSrc(null)}
           style={{
@@ -449,6 +634,33 @@ export function GuideViewer({ guideId, apiBase }: GuideViewerProps) {
             cursor: 'zoom-out',
           }}
         >
+          <button
+            type="button"
+            aria-label="Close screenshot preview"
+            onClick={(evt) => {
+              evt.stopPropagation();
+              setLightboxSrc(null);
+            }}
+            style={{
+              position: 'absolute',
+              top: 16,
+              right: 16,
+              width: 40,
+              height: 40,
+              borderRadius: '50%',
+              border: '1px solid rgba(255,255,255,0.35)',
+              background: 'rgba(0,0,0,0.65)',
+              color: '#fff',
+              fontSize: 22,
+              lineHeight: 1,
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            ×
+          </button>
           <img
             src={lightboxSrc}
             alt="Zoomed step screenshot"
