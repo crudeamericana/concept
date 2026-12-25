@@ -110,7 +110,20 @@ export function App() {
         void refreshLibrary(searchRef.current);
       }
     });
-    return () => unsub();
+
+    let lastStatusRefresh = Date.now();
+    const onFocus = () => {
+      if (Date.now() - lastStatusRefresh >= 5000) {
+        lastStatusRefresh = Date.now();
+        void refreshStorageStatus();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+
+    return () => {
+      unsub();
+      window.removeEventListener('focus', onFocus);
+    };
   }, [api, refreshLibrary, refreshStorageStatus]);
 
   // Debounced, race-guarded library search

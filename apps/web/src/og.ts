@@ -3,6 +3,7 @@ export interface OgVideoMeta {
   description: string;
   thumbnailUrl?: string | null;
   url: string;
+  ogType?: 'video.other' | 'article';
 }
 
 export function escapeHtmlAttr(value: string): string {
@@ -27,12 +28,13 @@ function isSafeHttpsUrl(value: string | null | undefined): value is string {
 export function buildOgMetaTags(meta: OgVideoMeta): string {
   const safeThumb = isSafeHttpsUrl(meta.thumbnailUrl) ? meta.thumbnailUrl : null;
   const lines = [
-    `<meta property="og:type" content="video.other" />`,
+    `<meta property="og:type" content="${meta.ogType ?? 'video.other'}" />`,
     `<meta property="og:title" content="${escapeHtmlAttr(meta.title)}" />`,
     `<meta property="og:description" content="${escapeHtmlAttr(meta.description)}" />`,
     `<meta property="og:url" content="${escapeHtmlAttr(meta.url)}" />`,
     `<meta name="twitter:card" content="${safeThumb ? 'summary_large_image' : 'summary'}" />`,
     `<meta name="twitter:title" content="${escapeHtmlAttr(meta.title)}" />`,
+    `<meta name="twitter:description" content="${escapeHtmlAttr(meta.description)}" />`,
   ];
 
   if (safeThumb) {

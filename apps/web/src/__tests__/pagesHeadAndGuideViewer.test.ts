@@ -6,9 +6,12 @@ import { onRequestHead as guideOnRequestHead } from '../../functions/g/[id].js';
 import {
   formatGuideDocumentTitle,
   getUploadPollDelayMs,
+  GuideHttpError,
   GuideViewer,
+  isTransientPollStatus,
   MAX_UPLOAD_POLL_RETRIES,
   parseCommentErrorMessage,
+  resolveUploadPollErrorMessage,
   shouldRetryUploadPoll,
 } from '../GuideViewer.js';
 
@@ -42,7 +45,7 @@ function makePagesContext(pathname: string, id: string) {
 }
 
 describe('Pages Functions HEAD handlers', () => {
-  it('returns noindex/CSP headers and empty body for video HEAD requests', async () => {
+  it('returns noindex/CSP/nosniff/Referrer-Policy headers and empty body for video HEAD requests', async () => {
     const { ctx, assetsFetch, next } = makePagesContext('/AbCdEf1234', 'AbCdEf1234');
     const res = await videoOnRequestHead(ctx);
 
@@ -50,13 +53,15 @@ describe('Pages Functions HEAD handlers', () => {
     expect(assetsFetch).toHaveBeenCalledTimes(1);
     expect(res.status).toBe(200);
     expect(res.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(res.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
     expect(res.headers.get('cache-control')).toBe('private, no-cache');
     expect(res.headers.get('content-security-policy')).toContain("default-src 'self'");
     expect(res.headers.get('etag')).toBeNull();
     expect(await res.text()).toBe('');
   });
 
-  it('returns noindex/CSP headers and empty body for guide HEAD requests', async () => {
+  it('returns noindex/CSP/nosniff/Referrer-Policy headers and empty body for guide HEAD requests', async () => {
     const { ctx, assetsFetch, next } = makePagesContext('/g/GuideId123', 'GuideId123');
     const res = await guideOnRequestHead(ctx);
 
@@ -64,6 +69,8 @@ describe('Pages Functions HEAD handlers', () => {
     expect(assetsFetch).toHaveBeenCalledTimes(1);
     expect(res.status).toBe(200);
     expect(res.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(res.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
     expect(res.headers.get('cache-control')).toBe('private, no-cache');
     expect(res.headers.get('content-security-policy')).toContain("default-src 'self'");
     expect(res.headers.get('etag')).toBeNull();
@@ -109,7 +116,15 @@ describe('GuideViewer helpers and initial render', () => {
     expect(getUploadPollDelayMs(10)).toBe(15000);
   });
 
-  it('retries upload polls only on transient errors within the retry cap', () => {
+  it('classifies transient poll statuses and respects retry cap', () => {
+    expect(isTransientPollStatus(null)).toBe(true);
+    expect(isTransientPollStatus(429)).toBe(true);
+    expect(isTransientPollStatus(500)).toBe(true);
+    expect(isTransientPollStatus(503)).toBe(true);
+    expect(isTransientPollStatus(404)).toBe(false);
+    expect(isTransientPollStatus(410)).toBe(false);
+    expect(isTransientPollStatus(422)).toBe(false);
+
     expect(shouldRetryUploadPoll(null, 0)).toBe(true);
     expect(shouldRetryUploadPoll(429, 0)).toBe(true);
     expect(shouldRetryUploadPoll(500, MAX_UPLOAD_POLL_RETRIES - 1)).toBe(true);
@@ -118,6 +133,27 @@ describe('GuideViewer helpers and initial render', () => {
     expect(shouldRetryUploadPoll(404, 0)).toBe(false);
     expect(shouldRetryUploadPoll(410, 0)).toBe(false);
     expect(shouldRetryUploadPoll(422, 0)).toBe(false);
+  });
+
+  it('resolves poll error messages accurately even on the final retry attempt', () => {
+    expect(
+      resolveUploadPollErrorMessage(new GuideHttpError('Guide not found.', 404), true, MAX_UPLOAD_POLL_RETRIES)
+    ).toBe('Guide not found.');
+    expect(
+      resolveUploadPollErrorMessage(new GuideHttpError('Failed to load guide (410).', 410), true, MAX_UPLOAD_POLL_RETRIES)
+    ).toBe('Failed to load guide (410).');
+    expect(
+      resolveUploadPollErrorMessage(new GuideHttpError('Guide content could not be read.', 422), true, MAX_UPLOAD_POLL_RETRIES)
+    ).toBe('Guide content could not be read.');
+    expect(
+      resolveUploadPollErrorMessage(new GuideHttpError('Failed to load guide (503).', 503), true, MAX_UPLOAD_POLL_RETRIES)
+    ).toBe('Unable to check guide status right now. Please refresh to try again.');
+    expect(
+      resolveUploadPollErrorMessage(new TypeError('Failed to fetch'), true, MAX_UPLOAD_POLL_RETRIES)
+    ).toBe('Unable to check guide status right now. Please refresh to try again.');
+    expect(
+      resolveUploadPollErrorMessage(new GuideHttpError('Failed to load guide (503).', 503), false, 0)
+    ).toBe('Failed to load guide (503).');
   });
 
   it('extracts trimmed server comment error messages with safe fallback', () => {

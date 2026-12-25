@@ -129,6 +129,18 @@
     outline: 2px solid var(--accent-solid);
     outline-offset: 2px;
   }
+
+  .visually-hidden:where(:not(:focus-within, :active)) {
+    position: absolute !important;
+    clip-path: inset(50%) !important;
+    overflow: hidden !important;
+    width: 1px !important;
+    height: 1px !important;
+    margin: -1px !important;
+    padding: 0 !important;
+    border: 0 !important;
+    white-space: nowrap !important;
+  }
 }
 
 @layer components {
@@ -164,6 +176,27 @@
     grid-template-columns: minmax(0, 1fr) 340px;
     gap: 20px;
     align-items: start;
+  }
+
+  dialog.yarn-dialog {
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    max-width: min(92vw, 1200px);
+    max-height: 92vh;
+    overflow: visible;
+  }
+
+  dialog.yarn-dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog.yarn-dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background: rgba(15, 23, 42, 0.78);
+    backdrop-filter: blur(2px);
   }
 
   @media (max-width: 860px) {

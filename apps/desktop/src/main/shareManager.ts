@@ -183,6 +183,7 @@ export class ShareManager {
         this.auth.getSessionToken(),
         this.auth.getSettings(),
       ]);
+      const apiBase = settings.apiBaseUrl.replace(/\/+$/, '');
 
       const existingVideoId =
         rec.share &&
@@ -243,7 +244,7 @@ export class ShareManager {
         const uploadedVideo = await client.putFile(`${baseName}.mp4`, exported.outputPath, 'video/mp4');
 
         emit({ stage: 'completing', percent: 90, message: 'Registering permanent BYO share link…' });
-        const regRes = await this.fetchImpl(`${settings.apiBaseUrl}/api/v1/videos/register-byo`, {
+        const regRes = await this.fetchImpl(`${apiBase}/api/v1/videos/register-byo`, {
           method: 'POST',
           headers: authHeaders,
           body: JSON.stringify({
@@ -295,7 +296,7 @@ export class ShareManager {
       // Path B: Hosted Free (45d, 1080p) or Paid ($10/mo, Permanent 2K) on R2
       // -----------------------------------------------------------------------
       emit({ stage: 'initializing', percent: 30, message: 'Creating instant share link…' });
-      const initRes = await this.fetchImpl(`${settings.apiBaseUrl}/api/v1/videos/init`, {
+      const initRes = await this.fetchImpl(`${apiBase}/api/v1/videos/init`, {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
@@ -379,7 +380,7 @@ export class ShareManager {
         message: 'Verifying upload…',
       });
       const completeRes = await this.fetchImpl(
-        `${settings.apiBaseUrl}/api/v1/videos/${initData.id}/complete`,
+        `${apiBase}/api/v1/videos/${initData.id}/complete`,
         {
           method: 'POST',
           headers: authHeaders,
@@ -451,12 +452,13 @@ export class ShareManager {
       this.auth.getSessionToken(),
       this.auth.getSettings(),
     ]);
+    const apiBase = settings.apiBaseUrl.replace(/\/+$/, '');
 
     const headers: Record<string, string> = { 'x-device-hash': deviceHash };
     if (sessionToken) headers.authorization = `Bearer ${sessionToken}`;
 
     const res = await this.fetchImpl(
-      `${settings.apiBaseUrl}/api/v1/videos/${encodeURIComponent(rec.share.shareId)}`,
+      `${apiBase}/api/v1/videos/${encodeURIComponent(rec.share.shareId)}`,
       { method: 'DELETE', headers }
     );
 

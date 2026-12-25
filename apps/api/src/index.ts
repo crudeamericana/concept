@@ -72,15 +72,12 @@ export default {
           )
         );
       }
+      await env.DB.prepare(
+        `UPDATE videos SET status = 'expired' WHERE id = ? AND status = 'uploading'`
+      )
+        .bind(row.id)
+        .run();
     }
-
-    await env.DB.prepare(
-      `UPDATE videos
-       SET status = 'expired'
-       WHERE status = 'uploading' AND created_at <= ?`
-    )
-      .bind(staleUploadCutoff)
-      .run();
 
     // 2b. Purge R2 objects for stale uploading guides (>24h) before marking expired
     const staleGuides = await env.DB.prepare(

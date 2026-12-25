@@ -101,6 +101,13 @@ function createScheduledEnv() {
                 }
                 return { success: true };
               }
+              if (sql.includes("UPDATE videos SET status = 'expired' WHERE id = ? AND status = 'uploading'")) {
+                const v = videos.get(String(args[0]));
+                if (v && v.status === 'uploading') {
+                  v.status = 'expired';
+                }
+                return { success: true };
+              }
               if (sql.includes("UPDATE videos") && sql.includes("WHERE status = 'uploading' AND created_at <= ?")) {
                 const cutoff = Number(args[0]);
                 for (const v of videos.values()) {
@@ -494,5 +501,52 @@ describe('scheduled worker cleanup', () => {
 
     expect(stripeEvents.has('evt_old')).toBe(false);
     expect(stripeEvents.has('evt_recent')).toBe(true);
+  });
+
+  it('expires only the 200 purged stale uploading videos per run so backlogged rows do not leak R2 objects', async () => {
+    const { env, videos, free } = createScheduledEnv();
+    const staleCreatedAt = Date.now() - 25 * 60 * 60 * 1000;
+
+    for (let i = 0; i < 205; i++) {
+      const id = `v-stale-${String(i).padStart(3, '0')}`;
+      const key = `v/${id}/tok.mp4`;
+      videos.set(id, {
+        id,
+        owner_user_id: null,
+        owner_device_hash: 'd'.repeat(64),
+        title: `Stale ${i}`,
+        duration_ms: 1000,
+        width: 1280,
+        height: 720,
+        size_bytes: 128,
+        storage_tier: 'free',
+        media_url: `https://api.yarn.test/${id}.mp4`,
+        thumbnail_url: null,
+        r2_object_key: key,
+        transcript_url: null,
+        status: 'uploading',
+        expires_at: null,
+        created_at: staleCreatedAt,
+      });
+      free.store.add(key);
+    }
+
+    await worker.scheduled({} as ScheduledController, env);
+
+    const expiredCount = [...videos.values()].filter((v) => v.status === 'expired').length;
+    const stillUploadingCount = [...videos.values()].filter((v) => v.status === 'uploading').length;
+    expect(expiredCount).toBe(200);
+    expect(stillUploadingCount).toBe(5);
+    expect(free.store.size).toBe(5);
+
+    // Every remaining R2 key belongs strictly to a video still in 'uploading' state
+    for (const v of videos.values()) {
+      expect(free.store.has(v.r2_object_key!)).toBe(v.status === 'uploading');
+    }
+
+    // Second run clears the final 5
+    await worker.scheduled({} as ScheduledController, env);
+    expect([...videos.values()].filter((v) => v.status === 'expired')).toHaveLength(205);
+    expect(free.store.size).toBe(0);
   });
 });

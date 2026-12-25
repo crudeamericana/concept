@@ -19,6 +19,8 @@ function buildSecurityHeaders(baseHeaders: Headers): Headers {
   headers.delete('etag');
   headers.set('Cache-Control', 'private, no-cache');
   headers.set('X-Robots-Tag', 'noindex, nofollow');
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
   headers.set(
     'Content-Security-Policy',
     "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; connect-src 'self' https:; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'self'"
@@ -41,13 +43,14 @@ async function handleRequest(context: PagesContext, isHead: boolean): Promise<Re
     return new Response(null, { status: baseResponse.status, headers });
   }
 
-  if (!context.env.API_BASE_URL) {
+  const rawApiBase = context.env.API_BASE_URL?.trim();
+  if (!rawApiBase) {
     return new Response(baseResponse.body, { status: baseResponse.status, headers });
   }
 
   let html = await baseResponse.text();
   try {
-    const apiBase = context.env.API_BASE_URL.replace(/\/+$/, '');
+    const apiBase = rawApiBase.replace(/\/+$/, '');
     const metaRes = await fetch(`${apiBase}/api/v1/guides/${encodeURIComponent(id)}`, {
       signal: AbortSignal.timeout(3000),
     });
@@ -69,6 +72,7 @@ async function handleRequest(context: PagesContext, isHead: boolean): Promise<Re
               : guide.summary || `${guide.stepCount ?? 0}-step guide — created locally with Yarn.`,
           thumbnailUrl: guide.thumbnailUrl ?? null,
           url: canonicalUrl,
+          ogType: 'article',
         });
       }
     } else {

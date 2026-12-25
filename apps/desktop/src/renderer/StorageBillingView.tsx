@@ -53,27 +53,47 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
   const [magicSent, setMagicSent] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [billingAction, setBillingAction] = useState<'checkout' | 'portal' | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [authMessage, setAuthMessage] = useState<NoticeMessage | null>(null);
+  const copiedCorsTimerRef = useRef<number | null>(null);
+  const lastRefreshRef = useRef(0);
 
   const refresh = useCallback(async () => {
     if (!api) return;
-    const [byo, acc] = await Promise.all([api.getByoConfig(), api.getAccountInfo()]);
-    setByoPublic(byo);
-    setAccount(acc);
-    if (byo.configured) {
-      setProvider(byo.provider);
-      setEndpointUrl(byo.endpointUrl);
-      setBucketName(byo.bucketName);
-      setRegion(byo.region);
-      setPublicBaseUrl(byo.publicBaseUrl);
-      setKeyPrefix(byo.keyPrefix);
+    lastRefreshRef.current = Date.now();
+    setRefreshing(true);
+    try {
+      const [byo, acc] = await Promise.all([api.getByoConfig(), api.getAccountInfo()]);
+      setByoPublic(byo);
+      setAccount(acc);
+      if (byo.configured) {
+        setProvider(byo.provider);
+        setEndpointUrl(byo.endpointUrl);
+        setBucketName(byo.bucketName);
+        setRegion(byo.region);
+        setPublicBaseUrl(byo.publicBaseUrl);
+        setKeyPrefix(byo.keyPrefix);
+      }
+      await onStatusChanged();
+    } catch (err) {
+      setAuthMessage({ kind: 'error', text: err instanceof Error ? err.message : 'Could not refresh account status.' });
+    } finally {
+      setRefreshing(false);
     }
-  }, [api]);
+  }, [api, onStatusChanged]);
 
   useEffect(() => {
     void refresh();
+    const onFocus = () => {
+      if (Date.now() - lastRefreshRef.current >= 3000) {
+        void refresh();
+      }
+    };
+    window.addEventListener('focus', onFocus);
     return () => {
+      window.removeEventListener('focus', onFocus);
       if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+      if (copiedCorsTimerRef.current !== null) window.clearTimeout(copiedCorsTimerRef.current);
     };
   }, [refresh]);
 
@@ -469,7 +489,8 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
               onClick={async () => {
                 await api?.copyToClipboard(BYO_RECOMMENDED_CORS_JSON);
                 setCopiedCors(true);
-                window.setTimeout(() => setCopiedCors(false), 1800);
+                if (copiedCorsTimerRef.current !== null) window.clearTimeout(copiedCorsTimerRef.current);
+                copiedCorsTimerRef.current = window.setTimeout(() => setCopiedCors(false), 1800);
               }}
               style={{
                 position: 'absolute',
@@ -587,10 +608,11 @@ export function StorageBillingView({ onStatusChanged }: StorageBillingViewProps)
               <div style={{ display: 'flex', gap: 8 }}>
                 <button
                   type="button"
+                  disabled={refreshing}
                   onClick={() => void refresh()}
                   className="yarn-chip-btn"
                 >
-                  Refresh
+                  {refreshing ? 'Refreshing…' : 'Refresh'}
                 </button>
                 <button
                   type="button"

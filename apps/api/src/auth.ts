@@ -74,13 +74,14 @@ export async function sendMagicLinkEmail(
   email: string,
   token: string
 ): Promise<boolean> {
-  if (!env.RESEND_API_KEY) return false;
-  const from = env.EMAIL_FROM ?? 'Yarn <noreply@yarn.example>';
+  const apiKey = env.RESEND_API_KEY?.trim();
+  if (!apiKey) return false;
+  const from = env.EMAIL_FROM?.trim() || 'Yarn <noreply@yarn.example>';
   try {
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${env.RESEND_API_KEY}`,
+        authorization: `Bearer ${apiKey}`,
         'content-type': 'application/json',
       },
       body: JSON.stringify({
@@ -92,6 +93,9 @@ export async function sendMagicLinkEmail(
       signal: AbortSignal.timeout(10_000),
     });
     const ok = res.ok;
+    if (!ok) {
+      console.error(JSON.stringify({ event: 'resend_send_failed', status: res.status }));
+    }
     await res.body?.cancel().catch(() => undefined);
     return ok;
   } catch {

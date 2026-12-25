@@ -562,10 +562,11 @@ async function bootstrap(): Promise<void> {
   // Optional Account & $10/mo Paid Hosting
   ipcMain.handle('account:requestMagicLink', async (_evt, email: string) => {
     const { apiBaseUrl } = await deviceAuth.getSettings();
-    const res = await fetch(`${apiBaseUrl}/api/v1/auth/magic-link`, {
+    const apiBase = apiBaseUrl.replace(/\/+$/, '');
+    const res = await fetch(`${apiBase}/api/v1/auth/magic-link`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ email }),
+      body: JSON.stringify({ email: email.trim() }),
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
@@ -577,10 +578,11 @@ async function bootstrap(): Promise<void> {
 
   ipcMain.handle('account:verifyMagicLink', async (_evt, token: string) => {
     const { apiBaseUrl } = await deviceAuth.getSettings();
-    const res = await fetch(`${apiBaseUrl}/api/v1/auth/verify`, {
+    const apiBase = apiBaseUrl.replace(/\/+$/, '');
+    const res = await fetch(`${apiBase}/api/v1/auth/verify`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ token }),
+      body: JSON.stringify({ token: token.trim() }),
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
@@ -598,11 +600,16 @@ async function bootstrap(): Promise<void> {
       deviceAuth.getSettings(),
     ]);
     if (!token) return null;
+    const apiBase = apiBaseUrl.replace(/\/+$/, '');
     try {
-      const res = await fetch(`${apiBaseUrl}/api/v1/auth/me`, {
+      const res = await fetch(`${apiBase}/api/v1/auth/me`, {
         headers: { authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(10_000),
       });
+      if (res.status === 401) {
+        await deviceAuth.clearSessionToken();
+        return null;
+      }
       if (!res.ok) return null;
       return (await res.json()) as UserAccountInfo;
     } catch {
@@ -617,8 +624,9 @@ async function bootstrap(): Promise<void> {
     ]);
     await deviceAuth.clearSessionToken();
     if (token) {
+      const apiBase = apiBaseUrl.replace(/\/+$/, '');
       // Best-effort server-side session revocation
-      await fetch(`${apiBaseUrl}/api/v1/auth/logout`, {
+      await fetch(`${apiBase}/api/v1/auth/logout`, {
         method: 'POST',
         headers: { authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(5_000),
@@ -632,7 +640,8 @@ async function bootstrap(): Promise<void> {
       deviceAuth.getSettings(),
     ]);
     if (!token) throw new Error('Sign in first to start Paid Hosting ($10/mo).');
-    const res = await fetch(`${apiBaseUrl}/api/v1/billing/checkout`, {
+    const apiBase = apiBaseUrl.replace(/\/+$/, '');
+    const res = await fetch(`${apiBase}/api/v1/billing/checkout`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(10_000),
@@ -642,10 +651,16 @@ async function bootstrap(): Promise<void> {
       throw new Error(`Checkout failed (${res.status}): ${msg}`);
     }
     const data = (await res.json()) as { checkoutUrl: string };
-    const parsed = new URL(data.checkoutUrl);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      await shell.openExternal(parsed.toString());
+    let parsed: URL;
+    try {
+      parsed = new URL(data.checkoutUrl);
+    } catch {
+      throw new Error('Server returned an invalid billing URL.');
     }
+    if (parsed.protocol !== 'https:') {
+      throw new Error('Server returned an invalid billing URL.');
+    }
+    await shell.openExternal(parsed.toString());
     return data;
   });
 
@@ -655,7 +670,8 @@ async function bootstrap(): Promise<void> {
       deviceAuth.getSettings(),
     ]);
     if (!token) throw new Error('Sign in first to open Billing Portal.');
-    const res = await fetch(`${apiBaseUrl}/api/v1/billing/portal`, {
+    const apiBase = apiBaseUrl.replace(/\/+$/, '');
+    const res = await fetch(`${apiBase}/api/v1/billing/portal`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(10_000),
@@ -665,10 +681,16 @@ async function bootstrap(): Promise<void> {
       throw new Error(`Billing portal failed (${res.status}): ${msg}`);
     }
     const data = (await res.json()) as { portalUrl: string };
-    const parsed = new URL(data.portalUrl);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      await shell.openExternal(parsed.toString());
+    let parsed: URL;
+    try {
+      parsed = new URL(data.portalUrl);
+    } catch {
+      throw new Error('Server returned an invalid billing URL.');
     }
+    if (parsed.protocol !== 'https:') {
+      throw new Error('Server returned an invalid billing URL.');
+    }
+    await shell.openExternal(parsed.toString());
     return data;
   });
 

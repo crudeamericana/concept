@@ -85,6 +85,8 @@ export class GuideShareManager {
       ...(sessionToken ? { authorization: `Bearer ${sessionToken}` } : {}),
     };
 
+    const previousShareId = this.libraryDb.getGuideById(guideId)?.share?.shareId ?? null;
+
     // 2. Initialize hosted guide share
     const initRes = await this.fetchFn(`${apiBase}/api/v1/guides/init`, {
       method: 'POST',
@@ -225,6 +227,19 @@ export class GuideShareManager {
 
     if (!updated) {
       throw new Error(`Failed to persist share metadata for guide ${guideId}`);
+    }
+
+    // Best-effort cleanup of superseded remote share after the new share is active and persisted
+    if (previousShareId && previousShareId !== initData.id) {
+      await this.fetchFn(
+        `${apiBase}/api/v1/guides/${encodeURIComponent(previousShareId)}`,
+        {
+          method: 'DELETE',
+          headers: authHeaders,
+        }
+      )
+        .then((res) => res.body?.cancel().catch(() => undefined))
+        .catch(() => undefined);
     }
 
     return {

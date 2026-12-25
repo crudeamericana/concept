@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ALLOWED_REACTIONS,
   PLAYBACK_SPEEDS,
@@ -10,7 +10,14 @@ import {
   type PublicVideoPayload,
   type Transcript,
 } from '@yarn/shared';
-import { GuideViewer } from './GuideViewer.js';
+import {
+  GuideHttpError,
+  GuideViewer,
+  getUploadPollDelayMs,
+  isAbortError,
+  resolveUploadPollErrorMessage,
+  shouldRetryUploadPoll,
+} from './GuideViewer.js';
 import { computeMarkerPercent, formatTimeMs, transcriptToWebVtt } from './viewerUtils.js';
 import { YarnIcon } from './YarnIcon.js';
 
@@ -64,6 +71,10 @@ export function App() {
 
 function VideoViewer({ apiBase }: { apiBase: string }) {
   const videoId = getVideoIdFromPath();
+  const authorInputId = useId();
+  const commentBodyId = useId();
+  const reportReasonId = useId();
+  const reportDetailsId = useId();
 
   const [video, setVideo] = useState<PublicVideoPayload | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -96,7 +107,9 @@ function VideoViewer({ apiBase }: { apiBase: string }) {
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const timelineBarRef = useRef<HTMLDivElement | null>(null);
+  const reportDialogRef = useRef<HTMLDialogElement | null>(null);
   const pulseTimerRef = useRef<number | null>(null);
+  const copiedLinkTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     document.title = video?.title ? `${video.title} — Yarn` : 'Yarn';
@@ -105,6 +118,7 @@ function VideoViewer({ apiBase }: { apiBase: string }) {
   useEffect(() => {
     return () => {
       if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+      if (copiedLinkTimerRef.current !== null) window.clearTimeout(copiedLinkTimerRef.current);
     };
   }, []);
 
@@ -112,34 +126,59 @@ function VideoViewer({ apiBase }: { apiBase: string }) {
     if (!videoId) return;
     let cancelled = false;
     let pollTimer: number | undefined;
+    let activeController: AbortController | null = null;
+    let pollFailures = 0;
 
-    async function load() {
+    async function load(isPoll = false) {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+
       try {
-        const res = await fetch(`${apiBase}/api/v1/videos/${encodeURIComponent(videoId!)}`);
+        const res = await fetch(`${apiBase}/api/v1/videos/${encodeURIComponent(videoId!)}`, {
+          signal: controller.signal,
+        });
+        if (cancelled || controller.signal.aborted) return;
         if (!res.ok) {
-          if (!cancelled) {
-            setError(res.status === 404 ? 'Recording not found.' : 'Failed to load recording.');
-          }
-          return;
+          throw new GuideHttpError(
+            res.status === 404 ? 'Recording not found.' : `Failed to load recording (${res.status}).`,
+            res.status
+          );
         }
         const data = (await res.json()) as PublicVideoPayload;
-        if (!cancelled) {
-          setVideo(data);
-          setDurationMs(data.durationMs);
-          setError(null);
-          setVideoPlaybackError(false);
-          if (data.status === 'uploading') {
-            pollTimer = window.setTimeout(load, 3500);
-          }
+        if (cancelled || controller.signal.aborted) return;
+        setVideo(data);
+        setDurationMs(data.durationMs);
+        setError(null);
+        setVideoPlaybackError(false);
+        if (data.status === 'uploading') {
+          pollFailures = 0;
+          pollTimer = window.setTimeout(() => {
+            void load(true);
+          }, getUploadPollDelayMs(0));
         }
-      } catch {
-        if (!cancelled) setError('Unable to reach video server.');
+      } catch (err) {
+        if (cancelled || controller.signal.aborted || isAbortError(err)) return;
+        const status = err instanceof GuideHttpError ? err.status : null;
+        if (isPoll && shouldRetryUploadPoll(status, pollFailures)) {
+          pollFailures += 1;
+          pollTimer = window.setTimeout(() => {
+            void load(true);
+          }, getUploadPollDelayMs(pollFailures));
+          return;
+        }
+        setError(
+          err instanceof GuideHttpError || isPoll
+            ? resolveUploadPollErrorMessage(err, isPoll, pollFailures)
+            : 'Unable to reach video server.'
+        );
       }
     }
 
-    void load();
+    void load(false);
     return () => {
       cancelled = true;
+      activeController?.abort();
       if (pollTimer !== undefined) window.clearTimeout(pollTimer);
     };
   }, [apiBase, videoId, reloadNonce]);
@@ -154,12 +193,13 @@ function VideoViewer({ apiBase }: { apiBase: string }) {
     }
     let cancelled = false;
     let objectUrl: string | null = null;
+    const controller = new AbortController();
     setTranscriptStatus('loading');
 
-    void fetch(video.transcriptUrl)
+    void fetch(video.transcriptUrl, { signal: controller.signal })
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
       .then((raw) => {
-        if (cancelled) return;
+        if (cancelled || controller.signal.aborted) return;
         const parsed = TranscriptSchema.safeParse(raw);
         if (!parsed.success) {
           setTranscriptStatus('error');
@@ -171,12 +211,15 @@ function VideoViewer({ apiBase }: { apiBase: string }) {
         setCaptionTrackUrl(objectUrl);
         setTranscriptStatus('loaded');
       })
-      .catch(() => {
-        if (!cancelled) setTranscriptStatus('error');
+      .catch((err) => {
+        if (!cancelled && !controller.signal.aborted && !isAbortError(err)) {
+          setTranscriptStatus('error');
+        }
       });
 
     return () => {
       cancelled = true;
+      controller.abort();
       setCaptionTrackUrl(null);
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
@@ -188,14 +231,43 @@ function VideoViewer({ apiBase }: { apiBase: string }) {
     }
   }, [speed]);
 
-  // Escape closes Report modal
+  // Native <dialog> modal lifecycle + Safari light-dismiss fallback for closedby="any"
   useEffect(() => {
-    if (!showReportModal) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setShowReportModal(false);
+    const dialog = reportDialogRef.current;
+    if (!dialog) return;
+
+    if (showReportModal) {
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+
+    if (typeof HTMLDialogElement === 'undefined' || 'closedBy' in HTMLDialogElement.prototype) {
+      return;
+    }
+
+    const outside = (e: PointerEvent) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    let pressedOutside = false;
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutside = outside(e);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (pressedOutside && outside(e) && dialog.open) {
+        dialog.close();
+      }
+      pressedOutside = false;
+    };
+    dialog.addEventListener('pointerdown', onPointerDown);
+    dialog.addEventListener('pointerup', onPointerUp);
+    return () => {
+      dialog.removeEventListener('pointerdown', onPointerDown);
+      dialog.removeEventListener('pointerup', onPointerUp);
+    };
   }, [showReportModal]);
 
   // Keyboard shortcuts (Space/K play-pause, J/L or arrows +/-5s, M mute, F fullscreen)
@@ -586,7 +658,8 @@ function VideoViewer({ apiBase }: { apiBase: string }) {
               } catch {
                 setCopiedLink('failed');
               }
-              window.setTimeout(() => setCopiedLink('idle'), 2000);
+              if (copiedLinkTimerRef.current !== null) window.clearTimeout(copiedLinkTimerRef.current);
+              copiedLinkTimerRef.current = window.setTimeout(() => setCopiedLink('idle'), 2000);
             }}
             style={{
               padding: '7px 14px',
@@ -629,7 +702,7 @@ function VideoViewer({ apiBase }: { apiBase: string }) {
         </div>
       </header>
 
-      <div className="viewer-grid">
+      <main className="viewer-grid">
         <section>
           {video.mediaUrl && (
             videoPlaybackError ? (
@@ -932,14 +1005,23 @@ function VideoViewer({ apiBase }: { apiBase: string }) {
           {sidebarTab === 'comments' ? (
             <>
               <form onSubmit={(e) => void handlePostComment(e)} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <label htmlFor={authorInputId} className="visually-hidden">
+                  Your display name
+                </label>
                 <input
+                  id={authorInputId}
+                  autoComplete="name"
                   value={authorName}
                   onChange={(e) => setAuthorName(e.target.value)}
                   placeholder="Your display name (no account needed)"
                   maxLength={64}
                   style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border-strong)', fontSize: 13 }}
                 />
+                <label htmlFor={commentBodyId} className="visually-hidden">
+                  Comment
+                </label>
                 <textarea
+                  id={commentBodyId}
                   value={commentBody}
                   onChange={(e) => setCommentBody(e.target.value)}
                   placeholder="Add a comment…"
@@ -1084,125 +1166,125 @@ function VideoViewer({ apiBase }: { apiBase: string }) {
             </div>
           )}
         </aside>
-      </div>
+      </main>
 
-      {showReportModal && (
+      <dialog
+        ref={reportDialogRef}
+        className="yarn-dialog"
+        aria-labelledby="report-dialog-title"
+        onClose={() => setShowReportModal(false)}
+        {...({ closedby: 'any' } as Record<string, string>)}
+      >
         <div
-          onClick={() => setShowReportModal(false)}
           style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(15, 23, 42, 0.5)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 50,
+            background: 'var(--bg-surface)',
+            border: '1px solid var(--border)',
+            borderRadius: 12,
+            padding: 20,
+            width: 360,
+            maxWidth: '90vw',
+            boxShadow: '0 20px 50px rgba(0,0,0,0.3)',
           }}
         >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Report Recording"
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              background: 'var(--bg-surface)',
-              border: '1px solid var(--border)',
-              borderRadius: 12,
-              padding: 20,
-              width: 360,
-              maxWidth: '90vw',
-              boxShadow: '0 20px 50px rgba(0,0,0,0.3)',
-            }}
-          >
-            <h3 style={{ marginTop: 0 }}>Report Recording</h3>
-            {reportSubmitted ? (
-              <div>
-                <p style={{ fontSize: 14, color: 'var(--ink-secondary)' }}>
-                  Thanks — your report has been logged for review.
-                </p>
+          <h1 id="report-dialog-title" style={{ marginTop: 0, fontSize: 18 }}>
+            Report Recording
+          </h1>
+          {reportSubmitted ? (
+            <div>
+              <p style={{ fontSize: 14, color: 'var(--ink-secondary)' }}>
+                Thanks — your report has been logged for review.
+              </p>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => reportDialogRef.current?.close()}
+                style={{
+                  padding: '7px 14px',
+                  borderRadius: 8,
+                  border: '1px solid var(--border-strong)',
+                  background: 'var(--bg-chrome)',
+                  color: 'var(--ink)',
+                  fontWeight: 600,
+                  fontSize: 13,
+                  cursor: 'pointer',
+                }}
+              >
+                Close
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={(e) => void handleSubmitReport(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <label htmlFor={reportReasonId} className="visually-hidden">
+                Report reason
+              </label>
+              <select
+                id={reportReasonId}
+                autoFocus
+                value={reportReason}
+                onChange={(e) => setReportReason(e.target.value as typeof reportReason)}
+                style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border-strong)' }}
+              >
+                <option value="spam">Spam or scam</option>
+                <option value="copyright">Copyright / DMCA</option>
+                <option value="harassment">Harassment</option>
+                <option value="illegal">Illegal content</option>
+                <option value="other">Other</option>
+              </select>
+              <label htmlFor={reportDetailsId} className="visually-hidden">
+                Optional details
+              </label>
+              <textarea
+                id={reportDetailsId}
+                value={reportDetails}
+                onChange={(e) => setReportDetails(e.target.value)}
+                placeholder="Optional details…"
+                rows={3}
+                maxLength={1000}
+                style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border-strong)' }}
+              />
+              {reportError && (
+                <div role="alert" style={{ fontSize: 12, color: 'var(--danger)' }}>
+                  {reportError}
+                </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                 <button
                   type="button"
-                  onClick={() => setShowReportModal(false)}
+                  disabled={submittingReport}
+                  onClick={() => reportDialogRef.current?.close()}
                   style={{
-                    padding: '7px 14px',
-                    borderRadius: 8,
+                    padding: '6px 12px',
+                    borderRadius: 6,
                     border: '1px solid var(--border-strong)',
-                    background: 'var(--bg-chrome)',
+                    background: 'var(--bg-surface)',
                     color: 'var(--ink)',
+                    fontSize: 13,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingReport}
+                  style={{
+                    padding: '6px 12px',
+                    borderRadius: 6,
+                    border: 'none',
+                    background: 'var(--danger-solid)',
+                    color: '#FFFFFF',
                     fontWeight: 600,
                     fontSize: 13,
                     cursor: 'pointer',
                   }}
                 >
-                  Close
+                  {submittingReport ? 'Submitting…' : 'Submit Report'}
                 </button>
               </div>
-            ) : (
-              <form onSubmit={(e) => void handleSubmitReport(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <select
-                  aria-label="Report reason"
-                  value={reportReason}
-                  onChange={(e) => setReportReason(e.target.value as typeof reportReason)}
-                  style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border-strong)' }}
-                >
-                  <option value="spam">Spam or scam</option>
-                  <option value="copyright">Copyright / DMCA</option>
-                  <option value="harassment">Harassment</option>
-                  <option value="illegal">Illegal content</option>
-                  <option value="other">Other</option>
-                </select>
-                <textarea
-                  value={reportDetails}
-                  onChange={(e) => setReportDetails(e.target.value)}
-                  placeholder="Optional details…"
-                  rows={3}
-                  maxLength={1000}
-                  style={{ padding: 8, borderRadius: 6, border: '1px solid var(--border-strong)' }}
-                />
-                {reportError && (
-                  <div role="alert" style={{ fontSize: 12, color: 'var(--danger)' }}>
-                    {reportError}
-                  </div>
-                )}
-                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                  <button
-                    type="button"
-                    disabled={submittingReport}
-                    onClick={() => setShowReportModal(false)}
-                    style={{
-                      padding: '6px 12px',
-                      borderRadius: 6,
-                      border: '1px solid var(--border-strong)',
-                      background: 'var(--bg-surface)',
-                      color: 'var(--ink)',
-                      fontSize: 13,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={submittingReport}
-                    style={{
-                      padding: '6px 12px',
-                      borderRadius: 6,
-                      border: 'none',
-                      background: 'var(--danger-solid)',
-                      color: '#FFFFFF',
-                      fontWeight: 600,
-                      fontSize: 13,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    {submittingReport ? 'Submitting…' : 'Submit Report'}
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
+            </form>
+          )}
         </div>
-      )}
+      </dialog>
     </div>
   );
 }

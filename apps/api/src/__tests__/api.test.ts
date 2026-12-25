@@ -13,12 +13,14 @@ function createMockEnv(overrides?: Partial<WorkerEnv>): {
   env: WorkerEnv;
   freeObjects: Map<string, StoredR2Object>;
   reports: { id: string; video_id: string; reason: string }[];
+  bucketStats: { headCalls: number; getCalls: number };
 } {
   const videos = new Map<string, VideoRow>();
   const comments: CommentRow[] = [];
   const reactions: ReactionRow[] = [];
   const reports: { id: string; video_id: string; reason: string }[] = [];
   const freeObjects = new Map<string, StoredR2Object>();
+  const bucketStats = { headCalls: 0, getCalls: 0 };
 
   const makeMockBucket = (store: Map<string, StoredR2Object>): R2Bucket =>
     ({
@@ -31,6 +33,7 @@ function createMockEnv(overrides?: Partial<WorkerEnv>): {
         return { key, size: bytes.byteLength };
       },
       async head(key: string) {
+        bucketStats.headCalls += 1;
         const found = store.get(key);
         if (!found) return null;
         return {
@@ -40,6 +43,7 @@ function createMockEnv(overrides?: Partial<WorkerEnv>): {
         };
       },
       async get(key: string, options?: { range?: { offset: number; length: number } }) {
+        bucketStats.getCalls += 1;
         const found = store.get(key);
         if (!found) return null;
         const slice = options?.range
@@ -217,6 +221,7 @@ function createMockEnv(overrides?: Partial<WorkerEnv>): {
     },
     freeObjects,
     reports,
+    bucketStats,
   };
 }
 
@@ -601,6 +606,71 @@ describe('yarn-api Phase 2 routes', () => {
     const badRangeRes = await app.request(mediaUrl, { headers: { Range: 'bytes=500-600' } }, env);
     expect(badRangeRes.status).toBe(416);
     expect(badRangeRes.headers.get('Content-Range')).toBe('bytes */100');
+  });
+
+  it('returns 400 for 0-byte uploads, skips R2 head() on non-Range GET, sets nosniff, and trims PUBLIC_WEB_BASE_URL', async () => {
+    const app = createApp();
+    const { env, bucketStats } = createMockEnv({
+      PUBLIC_WEB_BASE_URL: '  https://v.yarn.test///  ',
+    });
+
+    const healthRes = await app.request('http://api.test/api/v1/videos/missing123', {}, env);
+    expect(healthRes.status).toBe(404);
+    expect(healthRes.headers.get('x-content-type-options')).toBe('nosniff');
+
+    const initRes = await app.request(
+      'http://api.test/api/v1/videos/init',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-device-hash': VALID_DEVICE_HASH },
+        body: JSON.stringify({
+          title: 'Polish Check',
+          durationMs: 5000,
+          width: 1280,
+          height: 720,
+          sizeBytes: 16,
+          storageTier: 'free',
+        }),
+      },
+      env
+    );
+    expect(initRes.status).toBe(201);
+    const init = (await initRes.json()) as InitVideoResponse;
+    expect(init.shareUrl).toBe(`https://v.yarn.test/${init.id}`);
+
+    // 0-byte stream without Content-Length returns 400 (not 413)
+    const emptyStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.close();
+      },
+    });
+    const emptyReq = new Request(init.uploadTargets.video.url, {
+      method: 'PUT',
+      headers: init.uploadTargets.video.headers,
+      body: emptyStream,
+      duplex: 'half',
+    } as RequestInit);
+    const emptyRes = await app.request(emptyReq, undefined, env);
+    expect(emptyRes.status).toBe(400);
+
+    // Upload valid bytes and verify non-Range GET uses get() directly without head()
+    const payload = new Uint8Array([1, 2, 3, 4, 5, 6]);
+    const putRes = await app.request(
+      init.uploadTargets.video.url,
+      { method: 'PUT', headers: init.uploadTargets.video.headers, body: payload },
+      env
+    );
+    expect(putRes.status).toBe(200);
+
+    bucketStats.headCalls = 0;
+    bucketStats.getCalls = 0;
+    const mediaRes = await app.request(`http://api.test/api/v1/media/free/${init.objectKey}`, {}, env);
+    expect(mediaRes.status).toBe(200);
+    expect(mediaRes.headers.get('Content-Length')).toBe('6');
+    expect(mediaRes.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(Array.from(new Uint8Array(await mediaRes.arrayBuffer()))).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(bucketStats.headCalls).toBe(0);
+    expect(bucketStats.getCalls).toBe(1);
   });
 });
 

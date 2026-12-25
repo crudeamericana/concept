@@ -86,6 +86,9 @@ function createBillingTestEnv() {
               return { success: true, meta: { changes: 0 } };
             }
             ml.used_at = Number(args[0]);
+          } else if (sql.startsWith('DELETE FROM magic_links WHERE token_hash = ?')) {
+            const deleted = magicLinks.delete(String(args[0]));
+            return { success: true, meta: { changes: deleted ? 1 : 0 } };
           } else if (sql.startsWith('INSERT INTO users') || sql.startsWith('INSERT OR IGNORE INTO users')) {
             const email = String(args[1]);
             const exists = [...users.values()].some((u) => u.email === email);
@@ -341,6 +344,7 @@ function createBillingTestEnv() {
     paidObjects,
     videos,
     users,
+    magicLinks,
     stripeEvents,
     triggerNextUserUpdateFailure() {
       failNextUserUpdate = true;
@@ -958,20 +962,19 @@ describe('Stripe webhook hardening, idempotency, and out-of-order handling', () 
     ).toBe(200);
     expect(users.get(user.id)!.plan).toBe('free');
 
-    // Seed existing IDs, then deliver checkout.session.completed with expanded object customer & omitted subscription
+    // Seed existing IDs, then deliver partial checkout.session.completed with omitted customer/subscription -> preserves via COALESCE
     users.get(user.id)!.stripe_customer_id = 'cus_keep';
     users.get(user.id)!.stripe_subscription_id = 'sub_keep';
     expect(
       (
         await sendSignedWebhook(app, env, {
-          id: 'evt_partial_expanded',
+          id: 'evt_partial_omitted',
           type: 'checkout.session.completed',
           data: {
             object: {
               mode: 'subscription',
               payment_status: 'paid',
               metadata: { user_id: user.id },
-              customer: { id: 'cus_expanded_obj' },
             },
           },
         })
@@ -980,6 +983,62 @@ describe('Stripe webhook hardening, idempotency, and out-of-order handling', () 
     expect(users.get(user.id)!.plan).toBe('paid');
     expect(users.get(user.id)!.stripe_customer_id).toBe('cus_keep');
     expect(users.get(user.id)!.stripe_subscription_id).toBe('sub_keep');
+
+    // Expanded customer/subscription objects extract `.id` cleanly even when stripe_subscription_id is NULL
+    const { user: expandedUser } = await signInTestUser(app, env, 'expanded@example.com');
+    expect(
+      (
+        await sendSignedWebhook(app, env, {
+          id: 'evt_expanded_checkout_null',
+          type: 'checkout.session.completed',
+          data: {
+            object: {
+              mode: 'subscription',
+              payment_status: 'paid',
+              metadata: { user_id: expandedUser.id },
+              customer: { id: 'cus_expanded_obj' },
+            },
+          },
+        })
+      ).status
+    ).toBe(200);
+    expect(users.get(expandedUser.id)!.plan).toBe('paid');
+    expect(users.get(expandedUser.id)!.stripe_customer_id).toBe('cus_expanded_obj');
+    expect(users.get(expandedUser.id)!.stripe_subscription_id).toBeNull();
+
+    expect(
+      (
+        await sendSignedWebhook(app, env, {
+          id: 'evt_expanded_del_null_sub',
+          type: 'customer.subscription.deleted',
+          data: {
+            object: {
+              id: 'sub_expanded_new',
+              customer: { id: 'cus_expanded_obj' },
+            },
+          },
+        })
+      ).status
+    ).toBe(200);
+    expect(users.get(expandedUser.id)!.plan).toBe('grace');
+
+    expect(
+      (
+        await sendSignedWebhook(app, env, {
+          id: 'evt_expanded_upd_null_sub',
+          type: 'customer.subscription.updated',
+          data: {
+            object: {
+              id: 'sub_expanded_new',
+              status: 'active',
+              customer: { id: 'cus_expanded_obj' },
+            },
+          },
+        })
+      ).status
+    ).toBe(200);
+    expect(users.get(expandedUser.id)!.plan).toBe('paid');
+    expect(users.get(expandedUser.id)!.stripe_subscription_id).toBe('sub_expanded_new');
   });
 
   it('handles customer.subscription.updated scoping, stale sub protection, out-of-order metadata fallback, and statuses', async () => {
@@ -1646,6 +1705,56 @@ describe('Stripe webhook hardening, idempotency, and out-of-order handling', () 
     const logs = errSpy.mock.calls.map((c) => c.join(' ')).join('\n');
     expect(logs).toContain('stripe_event_rollback_failed');
     expect(logs).toContain('evt_rollback_fail_1');
+  });
+
+  it('trims RESEND_API_KEY/EMAIL_FROM, logs sanitized status on failure, and deletes orphaned magic_links row', async () => {
+    const app = createApp();
+    const { env, magicLinks } = createBillingTestEnv();
+    env.ALLOW_DEV_MAGIC_LINK = 'false';
+    env.RESEND_API_KEY = '  re_test_trimmed_key  ';
+    env.EMAIL_FROM = '  Yarn <yarn@ducipont.com>  ';
+
+    let seenAuth: string | undefined;
+    let seenFrom: string | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      seenAuth = headers.get('authorization') ?? undefined;
+      const body = JSON.parse(String(init?.body)) as { from?: string };
+      seenFrom = body.from;
+      return new Response('{"message":"boom"}', { status: 500 });
+    });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const failRes = await app.request(
+      'http://api.test/api/v1/auth/magic-link',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'resendfail@example.com' }),
+      },
+      env
+    );
+    expect(failRes.status).toBe(502);
+    expect(seenAuth).toBe('Bearer re_test_trimmed_key');
+    expect(seenFrom).toBe('Yarn <yarn@ducipont.com>');
+    expect(magicLinks.size).toBe(0);
+    const logs = errSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+    expect(logs).toContain('resend_send_failed');
+    expect(logs).not.toContain('re_test_trimmed_key');
+    expect(logs).not.toContain('resendfail@example.com');
+
+    // Whitespace-only RESEND_API_KEY treated as unconfigured (503)
+    env.RESEND_API_KEY = '   ';
+    const unconfRes = await app.request(
+      'http://api.test/api/v1/auth/magic-link',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'unconfigured@example.com' }),
+      },
+      env
+    );
+    expect(unconfRes.status).toBe(503);
   });
 });
 

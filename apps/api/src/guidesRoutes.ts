@@ -4,7 +4,12 @@ import {
 } from '@yarn/shared';
 import type { Hono } from 'hono';
 import { nanoid } from 'nanoid';
-import { parseExpiryDays, readBoundedUploadBody } from './app.js';
+import {
+  getAffectedRowCount,
+  parseExpiryDays,
+  readBoundedUploadBody,
+  resolvePublicWebBaseUrl,
+} from './app.js';
 import { authenticateBearerUser, sha256Hex } from './auth.js';
 import type { MemoryRateLimiter } from './rateLimit.js';
 import type { GuideCommentRow, GuideRow, WorkerEnv } from './types.js';
@@ -155,7 +160,7 @@ export function registerGuideRoutes(
     const expiresAt = parsed.data.storageTier === 'free' ? now + expiryDays * MS_PER_DAY : null;
     const r2Prefix = `guides/${id}`;
     const apiOrigin = new URL(c.req.url).origin;
-    const webBase = c.env.PUBLIC_WEB_BASE_URL?.trim().replace(/\/+$/, '') || apiOrigin;
+    const webBase = resolvePublicWebBaseUrl(c.env.PUBLIC_WEB_BASE_URL, apiOrigin);
     const manifestUrl = `${apiOrigin}/api/v1/guides/${id}/assets/manifest.json`;
 
     await c.env.DB.prepare(
@@ -218,7 +223,7 @@ export function registerGuideRoutes(
       ? await authenticateBearerUser(c.env.DB, c.req.header('authorization'))
       : null;
     if (!deviceHash && !authUser) {
-      return c.json({ error: 'Missing X-Yarn-Device-Secret header.' }, 401);
+      return c.json({ error: 'Missing X-Yarn-Device-Secret or Authorization header.' }, 401);
     }
     const rateLimitKey = deviceHash ?? `user:${authUser!.id}`;
     if (!limiter.check(`guide-asset-put:dev:${rateLimitKey}`, 120, 60 * 60 * 1000)) {
@@ -249,6 +254,20 @@ export function registerGuideRoutes(
       return c.json({ error: uploadBody.error }, uploadBody.status);
     }
     const rawBytes = uploadBody.bytes;
+
+    if (name === 'manifest.json') {
+      let decoded: string;
+      let parsedManifest: unknown;
+      try {
+        decoded = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes);
+        parsedManifest = JSON.parse(decoded);
+      } catch {
+        return c.json({ error: 'Invalid manifest.json payload' }, 400);
+      }
+      if (!parsedManifest || typeof parsedManifest !== 'object' || Array.isArray(parsedManifest)) {
+        return c.json({ error: 'Invalid manifest.json payload' }, 400);
+      }
+    }
 
     const bucket = guide.storage_tier === 'paid' ? c.env.PAID_BUCKET : c.env.FREE_BUCKET;
     const prefix = `${(guide.r2_prefix ?? `guides/${id}`).replace(/\/+$/, '')}/`;
@@ -300,7 +319,7 @@ export function registerGuideRoutes(
       ? await authenticateBearerUser(c.env.DB, c.req.header('authorization'))
       : null;
     if (!deviceHash && !authUser) {
-      return c.json({ error: 'Missing X-Yarn-Device-Secret header.' }, 401);
+      return c.json({ error: 'Missing X-Yarn-Device-Secret or Authorization header.' }, 401);
     }
 
     const guide = await c.env.DB.prepare('SELECT * FROM guides WHERE id = ?')
@@ -347,14 +366,17 @@ export function registerGuideRoutes(
       }
     }
 
-    await c.env.DB.prepare(
-      `UPDATE guides SET status = 'active', thumbnail_url = ? WHERE id = ?`
+    const updateRes = await c.env.DB.prepare(
+      `UPDATE guides SET status = 'active', thumbnail_url = ? WHERE id = ? AND status = 'uploading'`
     )
       .bind(thumbnailUrl, id)
       .run();
+    if (getAffectedRowCount(updateRes) === 0) {
+      return c.json({ error: 'Guide is not in uploading state' }, 409);
+    }
 
     const apiOrigin = new URL(c.req.url).origin;
-    const webBase = c.env.PUBLIC_WEB_BASE_URL?.trim().replace(/\/+$/, '') || apiOrigin;
+    const webBase = resolvePublicWebBaseUrl(c.env.PUBLIC_WEB_BASE_URL, apiOrigin);
     return c.json({
       ok: true,
       id,
@@ -367,7 +389,7 @@ export function registerGuideRoutes(
   });
 
   // Serve public redacted guide asset (manifest.json or step images)
-  app.get('/api/v1/guides/:id/assets/:name', async (c) => {
+  app.on(['GET', 'HEAD'], '/api/v1/guides/:id/assets/:name', async (c) => {
     const id = c.req.param('id');
     const name = c.req.param('name');
     if (!GUIDE_ASSET_NAME_RE.test(name) || name.includes('..')) {
@@ -389,21 +411,46 @@ export function registerGuideRoutes(
 
     const bucket = guide.storage_tier === 'paid' ? c.env.PAID_BUCKET : c.env.FREE_BUCKET;
     const key = `${guide.r2_prefix ?? `guides/${id}`}/${name}`;
+    const mime = ALLOWED_ASSET_MIME[getExt(name)] ?? 'application/octet-stream';
+
+    if (c.req.method === 'HEAD') {
+      const head = await bucket.head(key);
+      if (!head) {
+        return c.json({ error: 'Asset not found' }, 404);
+      }
+      const headers = new Headers({
+        'content-type': mime,
+        'x-content-type-options': 'nosniff',
+        'x-robots-tag': 'noindex, nofollow',
+        'cache-control': 'public, max-age=300',
+      });
+      if (typeof head.size === 'number') {
+        headers.set('content-length', String(head.size));
+      }
+      if (head.httpEtag) {
+        headers.set('etag', head.httpEtag);
+      }
+      return new Response(null, { status: 200, headers });
+    }
+
     const obj = await bucket.get(key);
     if (!obj) {
       return c.json({ error: 'Asset not found' }, 404);
     }
 
-    const mime = ALLOWED_ASSET_MIME[getExt(name)] ?? 'application/octet-stream';
-    return new Response(obj.body, {
-      status: 200,
-      headers: {
-        'content-type': mime,
-        'x-content-type-options': 'nosniff',
-        'x-robots-tag': 'noindex, nofollow',
-        'cache-control': 'public, max-age=300',
-      },
+    const headers = new Headers({
+      'content-type': mime,
+      'x-content-type-options': 'nosniff',
+      'x-robots-tag': 'noindex, nofollow',
+      'cache-control': 'public, max-age=300',
     });
+    if (typeof obj.size === 'number') {
+      headers.set('content-length', String(obj.size));
+    }
+    if (obj.httpEtag) {
+      headers.set('etag', obj.httpEtag);
+    }
+    return new Response(obj.body, { status: 200, headers });
   });
 
   // Public guide metadata + comments
@@ -419,15 +466,19 @@ export function registerGuideRoutes(
     const expired = guide.expires_at !== null && guide.expires_at <= Date.now();
     const status = expired ? 'expired' : guide.status;
 
-    const commentsRes = await c.env.DB.prepare(
-      `SELECT id, guide_id, step_id, author_name, body, created_at
-       FROM guide_comments
-       WHERE guide_id = ?
-       ORDER BY created_at ASC
-       LIMIT 200`
-    )
-      .bind(id)
-      .all<GuideCommentRow>();
+    let comments: GuideCommentRow[] = [];
+    if (status === 'active') {
+      const commentsRes = await c.env.DB.prepare(
+        `SELECT id, guide_id, step_id, author_name, body, created_at
+         FROM guide_comments
+         WHERE guide_id = ?
+         ORDER BY created_at ASC
+         LIMIT 200`
+      )
+        .bind(id)
+        .all<GuideCommentRow>();
+      comments = commentsRes.results ?? [];
+    }
 
     c.header('X-Robots-Tag', 'noindex, nofollow');
     return c.json({
@@ -437,12 +488,12 @@ export function registerGuideRoutes(
       stepCount: guide.step_count,
       storageTier: guide.storage_tier,
       manifestUrl: status === 'active' ? guide.manifest_url : null,
-      thumbnailUrl: guide.thumbnail_url,
+      thumbnailUrl: status === 'active' ? guide.thumbnail_url : null,
       linkedVideoId: guide.linked_video_id,
       status,
       expiresAt: guide.expires_at,
       createdAt: guide.created_at,
-      comments: (commentsRes.results ?? []).map((row) => ({
+      comments: comments.map((row) => ({
         id: row.id,
         guideId: row.guide_id,
         stepId: row.step_id,
@@ -536,12 +587,20 @@ export function registerGuideRoutes(
       return c.json({ error: authz.error }, authz.status);
     }
 
+    const delRes = await c.env.DB.prepare(
+      `UPDATE guides SET status = 'deleted' WHERE id = ? AND status != 'deleted'`
+    )
+      .bind(id)
+      .run();
+    if (getAffectedRowCount(delRes) === 0) {
+      return c.json({ error: 'Guide not found' }, 404);
+    }
+
     if (guide.storage_tier !== 'byo') {
       const bucket = guide.storage_tier === 'paid' ? c.env.PAID_BUCKET : c.env.FREE_BUCKET;
       await deleteR2Prefix(bucket, guide.r2_prefix ?? `guides/${id}`, 'guide_r2_delete_failed');
     }
 
-    await c.env.DB.prepare(`UPDATE guides SET status = 'deleted' WHERE id = ?`).bind(id).run();
     return c.json({ ok: true, id });
   });
 }

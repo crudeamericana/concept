@@ -30,3 +30,7 @@ tmp/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local agent metadata
+.agents/
+PROJECT.md

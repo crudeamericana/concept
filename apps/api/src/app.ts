@@ -122,7 +122,35 @@ async function deleteHostedR2Objects(env: WorkerEnv, video: VideoRow): Promise<v
   );
 }
 
-function getAffectedRowCount(res: unknown): number {
+export function resolvePublicWebBaseUrl(
+  raw?: string,
+  fallback = 'https://yarn-web-eu6.pages.dev'
+): string {
+  return raw?.trim().replace(/\/+$/, '') || fallback.replace(/\/+$/, '');
+}
+
+function resolveMediaBaseUrl(raw: string | undefined, fallback: string): string {
+  return raw?.trim().replace(/\/+$/, '') || fallback.replace(/\/+$/, '');
+}
+
+function extractStripeObjectId(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed || null;
+  }
+  if (
+    value &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    typeof (value as { id?: unknown }).id === 'string'
+  ) {
+    const trimmed = (value as { id: string }).id.trim();
+    return trimmed || null;
+  }
+  return null;
+}
+
+export function getAffectedRowCount(res: unknown): number {
   const meta = (res as { meta?: { changes?: number } } | null)?.meta;
   return typeof meta?.changes === 'number' ? meta.changes : 1;
 }
@@ -171,7 +199,7 @@ export async function readBoundedUploadBody(
   }
 
   if (total === 0) {
-    return { ok: false, status: 413, error: 'Uploaded object cannot be empty' };
+    return { ok: false, status: 400, error: 'Uploaded object cannot be empty' };
   }
 
   const merged = new Uint8Array(total);
@@ -279,6 +307,11 @@ export function createApp() {
     })
   );
 
+  app.use('/api/*', async (c, next) => {
+    await next();
+    c.header('X-Content-Type-Options', 'nosniff');
+  });
+
   app.get('/health', (c) => {
     return c.json({ ok: true, service: 'yarn-api' });
   });
@@ -306,7 +339,7 @@ export function createApp() {
 
     // Security: NEVER return raw devToken unless ALLOW_DEV_MAGIC_LINK is explicitly set to 'true'
     const allowDevToken = c.env.ALLOW_DEV_MAGIC_LINK === 'true';
-    if (!allowDevToken && !c.env.RESEND_API_KEY) {
+    if (!allowDevToken && !c.env.RESEND_API_KEY?.trim()) {
       return c.json({ error: 'Email sign-in is not configured on this server yet.' }, 503);
     }
 
@@ -324,6 +357,10 @@ export function createApp() {
 
     const sent = await sendMagicLinkEmail(c.env, email, rawToken);
     if (!allowDevToken && !sent) {
+      await c.env.DB.prepare('DELETE FROM magic_links WHERE token_hash = ?')
+        .bind(tokenHash)
+        .run()
+        .catch(() => undefined);
       return c.json({ error: 'Failed to send sign-in email. Please try again.' }, 502);
     }
 
@@ -446,8 +483,7 @@ export function createApp() {
       return c.json({ error: 'Stripe billing is not configured on this server' }, 503);
     }
 
-    const rawWebBase = c.env.PUBLIC_WEB_BASE_URL?.trim().replace(/\/+$/, '');
-    const webBase = rawWebBase || 'https://yarn-web-eu6.pages.dev';
+    const webBase = resolvePublicWebBaseUrl(c.env.PUBLIC_WEB_BASE_URL);
     try {
       const session = await createStripeCheckoutSession({
         stripeSecretKey,
@@ -479,8 +515,7 @@ export function createApp() {
       return c.json({ error: 'Stripe billing is not configured on this server' }, 503);
     }
 
-    const rawWebBase = c.env.PUBLIC_WEB_BASE_URL?.trim().replace(/\/+$/, '');
-    const webBase = rawWebBase || 'https://yarn-web-eu6.pages.dev';
+    const webBase = resolvePublicWebBaseUrl(c.env.PUBLIC_WEB_BASE_URL);
     try {
       const portal = await createStripePortalSession({
         stripeSecretKey,
@@ -655,9 +690,8 @@ export function createApp() {
             ? obj.client_reference_id
             : null;
         const userId = metaUserId ?? refUserId;
-        const customerId = typeof obj.customer === 'string' && obj.customer ? obj.customer : null;
-        const subId =
-          typeof obj.subscription === 'string' && obj.subscription ? obj.subscription : null;
+        const customerId = extractStripeObjectId(obj.customer);
+        const subId = extractStripeObjectId(obj.subscription);
         if (userId && validMode && validPayment) {
           if (subId) {
             // Prevent delayed checkout.session.completed (with a distinct event.id) from
@@ -692,8 +726,8 @@ export function createApp() {
         // Scope by subscription ID when present and restrict to paid/grace so free users
         // never bounce back into grace on delayed delete events.
         const graceEndsAt = Date.now() + PAID_CANCELLATION_GRACE_DAYS * MS_PER_DAY;
-        const customerId = typeof obj.customer === 'string' && obj.customer ? obj.customer : null;
-        const subId = typeof obj.id === 'string' && obj.id ? obj.id : null;
+        const customerId = extractStripeObjectId(obj.customer);
+        const subId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : null;
         if (subId && customerId) {
           await c.env.DB.prepare(
             `UPDATE users
@@ -721,8 +755,8 @@ export function createApp() {
             .run();
         }
       } else if (eventType === 'customer.subscription.updated') {
-        const customerId = typeof obj.customer === 'string' && obj.customer ? obj.customer : null;
-        const subId = typeof obj.id === 'string' && obj.id ? obj.id : null;
+        const customerId = extractStripeObjectId(obj.customer);
+        const subId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : null;
         const metaUserId =
           typeof objMeta?.user_id === 'string' && objMeta.user_id ? objMeta.user_id : null;
         if (status === 'active' || status === 'trialing') {
@@ -897,12 +931,11 @@ export function createApp() {
     const transcriptKey = getDerivedCompanionKey(objectKey, 'transcript');
 
     const requestOrigin = new URL(c.req.url).origin;
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://yarn-web-eu6.pages.dev').replace(/\/$/, '');
-    const mediaBase = (
+    const webBase = resolvePublicWebBaseUrl(c.env.PUBLIC_WEB_BASE_URL);
+    const mediaBase =
       data.storageTier === 'paid'
-        ? (c.env.PAID_MEDIA_BASE_URL ?? `${requestOrigin}/api/v1/media/paid`)
-        : (c.env.FREE_MEDIA_BASE_URL ?? `${requestOrigin}/api/v1/media/free`)
-    ).replace(/\/$/, '');
+        ? resolveMediaBaseUrl(c.env.PAID_MEDIA_BASE_URL, `${requestOrigin}/api/v1/media/paid`)
+        : resolveMediaBaseUrl(c.env.FREE_MEDIA_BASE_URL, `${requestOrigin}/api/v1/media/free`);
 
     const mediaUrl = `${mediaBase}/${objectKey}`;
     const thumbnailUrl = `${mediaBase}/${thumbKey}`;
@@ -1197,7 +1230,7 @@ export function createApp() {
         .run();
     }
 
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://yarn-web-eu6.pages.dev').replace(/\/$/, '');
+    const webBase = resolvePublicWebBaseUrl(c.env.PUBLIC_WEB_BASE_URL);
     return c.json({
       id,
       status: 'active',
@@ -1281,6 +1314,25 @@ export function createApp() {
       return new Response(null, { status: 200, headers });
     }
 
+    if (!rangeHeader) {
+      const obj = await bucket.get(objectKey);
+      if (!obj) {
+        return c.json({ error: 'Media object not found' }, 404);
+      }
+
+      const headers = new Headers();
+      headers.set('Content-Type', obj.httpMetadata?.contentType ?? 'application/octet-stream');
+      headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+      headers.set('Accept-Ranges', 'bytes');
+      headers.set('X-Content-Type-Options', 'nosniff');
+      headers.set('X-Robots-Tag', 'noindex, nofollow');
+      if (obj.httpEtag) headers.set('ETag', obj.httpEtag);
+      if (typeof obj.size === 'number') {
+        headers.set('Content-Length', String(obj.size));
+      }
+      return new Response(obj.body, { status: 200, headers });
+    }
+
     const head = await bucket.head(objectKey);
     if (!head) {
       return c.json({ error: 'Media object not found' }, 404);
@@ -1344,7 +1396,7 @@ export function createApp() {
     const data = parsed.data;
     const now = Date.now();
     const videoId = data.existingVideoId ?? nanoid(10);
-    const webBase = (c.env.PUBLIC_WEB_BASE_URL ?? 'https://yarn-web-eu6.pages.dev').replace(/\/$/, '');
+    const webBase = resolvePublicWebBaseUrl(c.env.PUBLIC_WEB_BASE_URL);
 
     if (data.existingVideoId) {
       const existing = await c.env.DB.prepare('SELECT * FROM videos WHERE id = ?')

@@ -89,16 +89,20 @@ function createMockGuideEnv(opts?: { listPageSize?: number }) {
               }
               if (sql.includes("UPDATE guides SET status = 'active'")) {
                 const g = guides.get(String(args[1]));
-                if (g) {
-                  g.status = 'active';
-                  g.thumbnail_url = (args[0] as string | null) ?? null;
+                if (!g || (sql.includes("AND status = 'uploading'") && g.status !== 'uploading')) {
+                  return { success: true, meta: { changes: 0 } };
                 }
-                return { success: true };
+                g.status = 'active';
+                g.thumbnail_url = (args[0] as string | null) ?? null;
+                return { success: true, meta: { changes: 1 } };
               }
               if (sql.includes("UPDATE guides SET status = 'deleted'")) {
                 const g = guides.get(String(args[0]));
-                if (g) g.status = 'deleted';
-                return { success: true };
+                if (!g || (sql.includes("AND status != 'deleted'") && g.status === 'deleted')) {
+                  return { success: true, meta: { changes: 0 } };
+                }
+                g.status = 'deleted';
+                return { success: true, meta: { changes: 1 } };
               }
               if (sql.includes('INSERT INTO guide_comments')) {
                 comments.push({
@@ -1075,5 +1079,203 @@ describe('Guide Mode sharing API', () => {
     expect(completeData.shareUrl).toBe(`https://api.yarn.test/g/${initData.id}`);
     expect(completeData.thumbnailUrl).toBeNull();
     expect(guides.get(initData.id)?.thumbnail_url).toBeNull();
+  });
+
+  it('unifies 401 error messages, validates manifest.json, supports HEAD on assets, and omits comments/thumbnailUrl on non-active guides', async () => {
+    const app = createApp();
+    const { env, guides } = createMockGuideEnv();
+    const secret = 'device-secret-polish-guides';
+
+    // Unified 401 message across PUT, complete, DELETE
+    const put401 = await app.request(
+      'https://api.yarn.test/api/v1/guides/abc12345/assets/manifest.json',
+      { method: 'PUT', body: '{}' },
+      env
+    );
+    expect(put401.status).toBe(401);
+    expect((await put401.json()) as { error: string }).toEqual({
+      error: 'Missing X-Yarn-Device-Secret or Authorization header.',
+    });
+
+    const complete401 = await app.request(
+      'https://api.yarn.test/api/v1/guides/abc12345/complete',
+      { method: 'POST' },
+      env
+    );
+    expect(complete401.status).toBe(401);
+    expect((await complete401.json()) as { error: string }).toEqual({
+      error: 'Missing X-Yarn-Device-Secret or Authorization header.',
+    });
+
+    const delete401 = await app.request(
+      'https://api.yarn.test/api/v1/guides/abc12345',
+      { method: 'DELETE' },
+      env
+    );
+    expect(delete401.status).toBe(401);
+    expect((await delete401.json()) as { error: string }).toEqual({
+      error: 'Missing X-Yarn-Device-Secret or Authorization header.',
+    });
+
+    // Init guide and verify corrupt/non-object manifest.json is rejected with 400
+    const initRes = await app.request(
+      'https://api.yarn.test/api/v1/guides/init',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-yarn-device-secret': secret },
+        body: JSON.stringify({ title: 'Manifest Validation', stepCount: 1 }),
+      },
+      env
+    );
+    expect(initRes.status).toBe(201);
+    const { id } = (await initRes.json()) as { id: string };
+
+    const badJsonManifest = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`,
+      { method: 'PUT', headers: { 'x-yarn-device-secret': secret }, body: '{not-json' },
+      env
+    );
+    expect(badJsonManifest.status).toBe(400);
+
+    const arrayManifest = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`,
+      { method: 'PUT', headers: { 'x-yarn-device-secret': secret }, body: '[]' },
+      env
+    );
+    expect(arrayManifest.status).toBe(400);
+
+    const badUtf8Manifest = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`,
+      {
+        method: 'PUT',
+        headers: { 'x-yarn-device-secret': secret },
+        body: new Uint8Array([0xff, 0xfe]),
+      },
+      env
+    );
+    expect(badUtf8Manifest.status).toBe(400);
+
+    // Upload valid image + manifest and complete
+    expect(
+      (
+        await app.request(
+          `https://api.yarn.test/api/v1/guides/${id}/assets/step-0001.png`,
+          {
+            method: 'PUT',
+            headers: { 'x-yarn-device-secret': secret },
+            body: new Uint8Array([137, 80, 78, 71]),
+          },
+          env
+        )
+      ).status
+    ).toBe(200);
+
+    expect(
+      (
+        await app.request(
+          `https://api.yarn.test/api/v1/guides/${id}/assets/manifest.json`,
+          {
+            method: 'PUT',
+            headers: { 'x-yarn-device-secret': secret },
+            body: JSON.stringify({ version: 1, id, steps: [] }),
+          },
+          env
+        )
+      ).status
+    ).toBe(200);
+
+    expect(
+      (
+        await app.request(
+          `https://api.yarn.test/api/v1/guides/${id}/complete`,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-yarn-device-secret': secret },
+            body: JSON.stringify({ thumbnailName: 'step-0001.png' }),
+          },
+          env
+        )
+      ).status
+    ).toBe(200);
+
+    // HEAD on existing asset returns 200 with metadata headers and empty body
+    const headOk = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/step-0001.png`,
+      { method: 'HEAD' },
+      env
+    );
+    expect(headOk.status).toBe(200);
+    expect(headOk.headers.get('content-type')).toBe('image/png');
+    expect(headOk.headers.get('content-length')).toBe('4');
+    expect(headOk.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(headOk.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+    expect(await headOk.text()).toBe('');
+
+    // HEAD on missing asset returns 404
+    const headMissing = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/missing.png`,
+      { method: 'HEAD' },
+      env
+    );
+    expect(headMissing.status).toBe(404);
+
+    // Add comment, then expire guide -> GET omits thumbnailUrl/comments and HEAD returns 410
+    expect(
+      (
+        await app.request(
+          `https://api.yarn.test/api/v1/guides/${id}/comments`,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ authorName: 'Sam', body: 'Nice guide!' }),
+          },
+          env
+        )
+      ).status
+    ).toBe(201);
+
+    guides.get(id)!.status = 'expired';
+    const expiredGet = await app.request(`https://api.yarn.test/api/v1/guides/${id}`, {}, env);
+    expect(expiredGet.status).toBe(200);
+    const expiredMeta = (await expiredGet.json()) as {
+      status: string;
+      thumbnailUrl: string | null;
+      manifestUrl: string | null;
+      comments: unknown[];
+    };
+    expect(expiredMeta.status).toBe('expired');
+    expect(expiredMeta.thumbnailUrl).toBeNull();
+    expect(expiredMeta.manifestUrl).toBeNull();
+    expect(expiredMeta.comments).toEqual([]);
+
+    const headExpired = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/assets/step-0001.png`,
+      { method: 'HEAD' },
+      env
+    );
+    expect(headExpired.status).toBe(410);
+
+    // Double complete -> 409, double delete -> 404
+    guides.get(id)!.status = 'active';
+    const doubleComplete = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}/complete`,
+      { method: 'POST', headers: { 'x-yarn-device-secret': secret } },
+      env
+    );
+    expect(doubleComplete.status).toBe(409);
+
+    const del1 = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}`,
+      { method: 'DELETE', headers: { 'x-yarn-device-secret': secret } },
+      env
+    );
+    expect(del1.status).toBe(200);
+
+    const del2 = await app.request(
+      `https://api.yarn.test/api/v1/guides/${id}`,
+      { method: 'DELETE', headers: { 'x-yarn-device-secret': secret } },
+      env
+    );
+    expect(del2.status).toBe(404);
   });
 });

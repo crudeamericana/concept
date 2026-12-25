@@ -264,7 +264,7 @@ export function GuideEditorView({
           redactions: [
             ...s.screenshot.redactions,
             {
-              id: `red_${Date.now().toString(36)}`,
+              id: `red_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
               rect,
               reason: 'manual',
               source: 'manual',
@@ -278,10 +278,39 @@ export function GuideEditorView({
   }
 
   const [sharing, setSharing] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [polishing, setPolishing] = useState(false);
   const [shareUrl, setShareUrl] = useState<string | null>(null);
   const [storageTier, setStorageTier] = useState<'free' | 'paid'>('free');
   const [canUsePaid, setCanUsePaid] = useState(false);
+  const lastAccountRefreshRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const refreshAccountTier = useCallback(async (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastAccountRefreshRef.current < 3000) return;
+    lastAccountRefreshRef.current = now;
+    const getAccountInfo = window.yarn?.getAccountInfo;
+    if (!getAccountInfo) {
+      if (mountedRef.current) setCanUsePaid(false);
+      return;
+    }
+    try {
+      const acc = await getAccountInfo();
+      if (mountedRef.current) {
+        setCanUsePaid(acc?.plan === 'paid');
+      }
+    } catch {
+      if (mountedRef.current) setCanUsePaid(false);
+    }
+  }, []);
 
   useEffect(() => {
     let canceled = false;
@@ -299,28 +328,28 @@ export function GuideEditorView({
       })
       .catch(() => null);
 
-    const getAccountInfo = window.yarn?.getAccountInfo;
-    if (getAccountInfo) {
-      void getAccountInfo()
-        .then((acc) => {
-          if (!canceled) {
-            setCanUsePaid(acc?.plan === 'paid');
-          }
-        })
-        .catch(() => {
-          if (!canceled) setCanUsePaid(false);
-        });
-    } else {
-      setCanUsePaid(false);
-    }
+    void refreshAccountTier(true);
+
+    const onFocus = () => void refreshAccountTier(false);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshAccountTier(false);
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
       canceled = true;
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [api, doc.id]);
+  }, [api, doc.id, refreshAccountTier]);
 
   async function handleExport(format: GuideExportFormat) {
+    if (exporting) return;
     setError(null);
+    setExporting(true);
     setExportStatus(`Exporting ${format.toUpperCase()}…`);
     try {
       await persistNow(doc);
@@ -333,6 +362,8 @@ export function GuideEditorView({
     } catch (err) {
       setExportStatus(null);
       setError(err instanceof Error ? err.message : `Failed to export ${format.toUpperCase()}.`);
+    } finally {
+      setExporting(false);
     }
   }
 
@@ -352,6 +383,7 @@ export function GuideEditorView({
     } catch (err) {
       setExportStatus(null);
       setError(err instanceof Error ? err.message : 'Failed to share guide.');
+      void refreshAccountTier(true);
     } finally {
       setSharing(false);
     }
@@ -463,6 +495,7 @@ export function GuideEditorView({
             <button
               type="button"
               className="yarn-btn"
+              disabled={exporting}
               onClick={() => void handleExport('markdown')}
             >
               Export MD
@@ -470,6 +503,7 @@ export function GuideEditorView({
             <button
               type="button"
               className="yarn-btn"
+              disabled={exporting}
               onClick={() => void handleExport('html')}
             >
               Export HTML
@@ -477,6 +511,7 @@ export function GuideEditorView({
             <button
               type="button"
               className="yarn-btn"
+              disabled={exporting}
               onClick={() => void handleExport('pdf')}
             >
               Export PDF
